@@ -2,6 +2,7 @@
 
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
+#include <math.h>
 
 /// 说明
 /// ---------------------------------------------------------------
@@ -9,12 +10,12 @@
 /// 不链接任何第三方库，所以 iOS 12 上能正常安装、正常启动，
 /// 只是 rb_rvc_platform_supported() 返回 0，走不到这里。
 ///
-/// 模型约定（tools/export_rvc_coreml.py 导出，单个融合模型）：
-///   输入 audio      : Float32 [1, 1920]   16kHz / 120ms
-///   输入 sid        : Int32   [1]          音色编号（单音色固定 0）
-///   输入 semitones  : Float32 [1]          额外变调半音（0 为不调）
-///   输出 audio      : Float32 [1, 4800]   40kHz / 120ms
-/// 采样率换算全部在本文件内完成（48k→16k 抽取、40k→48k 线性插值）。
+/// 模型约定（tools/export_voice.py 导出，单个融合模型）：
+///   输入 audio_in  : Float32 [1, 1920]   16kHz / 120ms
+///   输入 f0        : Float32 [1, 12]     基频 Hz（本文件用自相关算，100fps）
+///   输入 semitones : Float32 [1]         额外变调半角（0 为不调）
+///   输出 audio_out : Float32 [1, 1, 4800] 40kHz / 120ms
+/// 采样率换算与基频估计全部在本文件内完成（48k→16k 抽取、40k→48k 线性插值）。
 /// ---------------------------------------------------------------
 
 #define RB_RVC_SR_IN 16000
@@ -96,12 +97,15 @@ static int rb_rvc_load_voice(rb_rvc *ctx, const char *voice, const char *modelsD
   NSString *base = [dir stringByAppendingPathComponent:name];
   NSString *c = [base stringByAppendingPathExtension:@"mlmodelc"];
   NSString *p = [base stringByAppendingPathExtension:@"mlpackage"];
+  NSString *s = [base stringByAppendingPathExtension:@"mlmodel"];
 
   MLModel *m = nil;
   if ([[NSFileManager defaultManager] fileExistsAtPath:c]) {
     m = rb_load_model(c);
   } else if ([[NSFileManager defaultManager] fileExistsAtPath:p]) {
     m = rb_load_model(p);
+  } else if ([[NSFileManager defaultManager] fileExistsAtPath:s]) {
+    m = rb_load_model(s);
   }
   if (!m) {
     ctx->ready = 0;
@@ -139,6 +143,56 @@ static void rb_ring_push(rb_rvc *c, const float *src, int n) {
   }
 }
 
+// ---------------- 基频估计（16k，20ms 窗 / 10ms 步进，归一化自相关） ----------------
+
+#define RB_F0_FRAMES 12
+#define RB_F0_WIN 320
+#define RB_F0_HOP 160
+#define RB_F0_LAG_MIN 32  // 500Hz
+#define RB_F0_LAG_MAX 320 // 50Hz
+
+static void rb_f0_16k(const float *x, int total, float *f0) {
+  for (int t = 0; t < RB_F0_FRAMES; t++) {
+    const float *f = x + t * RB_F0_HOP;
+    if ((t * RB_F0_HOP) + RB_F0_WIN > total) {
+      f0[t] = 0.0f;
+      continue;
+    }
+    // 去直流
+    float mean = 0.0f;
+    for (int i = 0; i < RB_F0_WIN; i++) mean += f[i];
+    mean /= (float)RB_F0_WIN;
+    // 能量门限（静音判无声）
+    float energy = 0.0f;
+    for (int i = 0; i < RB_F0_WIN; i++) {
+      float v = f[i] - mean;
+      energy += v * v;
+    }
+    if (energy / RB_F0_WIN < 1e-5f) {
+      f0[t] = 0.0f;
+      continue;
+    }
+    float best = 0.0f;
+    int bestLag = 0;
+    for (int lag = RB_F0_LAG_MIN; lag <= RB_F0_LAG_MAX; lag++) {
+      float s = 0.0f, e1 = 0.0f, e2 = 0.0f;
+      for (int i = 0; i + lag < RB_F0_WIN; i++) {
+        float a = f[i] - mean;
+        float b = f[i + lag] - mean;
+        s += a * b;
+        e1 += a * a;
+        e2 += b * b;
+      }
+      float r = s / (sqrtf(e1 * e2) + 1e-9f);
+      if (r > best) {
+        best = r;
+        bestLag = lag;
+      }
+    }
+    f0[t] = (bestLag && best > 0.3f) ? (float)RB_RVC_SR_IN / (float)bestLag : 0.0f;
+  }
+}
+
 // ---------------- CoreML 推理 ----------------
 
 static int rb_predict(rb_rvc *c, const float *in16, float *out40) {
@@ -151,11 +205,14 @@ static int rb_predict(rb_rvc *c, const float *in16, float *out40) {
   if (!audio) return 0;
   memcpy(audio.dataPointer, in16, RB_RVC_CHUNK_IN * sizeof(float));
 
-  MLMultiArray *sid = [[MLMultiArray alloc] initWithShape:@[ @1 ]
-                                                 dataType:MLMultiArrayDataTypeInt32
-                                                    error:&err];
-  if (!sid) return 0;
-  ((int32_t *)sid.dataPointer)[0] = 0;
+  // 基频：12 帧，与模型输出帧数一致
+  float f0buf[RB_F0_FRAMES];
+  rb_f0_16k(in16, RB_RVC_CHUNK_IN, f0buf);
+  MLMultiArray *f0arr = [[MLMultiArray alloc] initWithShape:@[ @1, @(RB_F0_FRAMES) ]
+                                                   dataType:MLMultiArrayDataTypeFloat32
+                                                      error:&err];
+  if (!f0arr) return 0;
+  memcpy(f0arr.dataPointer, f0buf, RB_F0_FRAMES * sizeof(float));
 
   MLMultiArray *semi = [[MLMultiArray alloc] initWithShape:@[ @1 ]
                                                   dataType:MLMultiArrayDataTypeFloat32
@@ -164,7 +221,7 @@ static int rb_predict(rb_rvc *c, const float *in16, float *out40) {
   ((float *)semi.dataPointer)[0] = 0.0f;
 
   NSDictionary<NSString *, id> *inputs =
-      @{@"audio" : audio, @"sid" : sid, @"semitones" : semi};
+      @{@"audio_in" : audio, @"f0" : f0arr, @"semitones" : semi};
 
   id<MLFeatureProvider> out = nil;
   @try {
@@ -181,7 +238,7 @@ static int rb_predict(rb_rvc *c, const float *in16, float *out40) {
     return 0;
   }
 
-  MLFeatureValue *fv = [out featureValueForName:@"audio"];
+  MLFeatureValue *fv = [out featureValueForName:@"audio_out"];
   MLMultiArray *y = fv.multiArrayValue;
   if (!y) return 0;
   memcpy(out40, y.dataPointer, RB_RVC_CHUNK_OUT * sizeof(float));
