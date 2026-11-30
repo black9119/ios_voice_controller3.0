@@ -41,16 +41,42 @@ class RbVoice {
   }
 
   /// 开启变声（同时开始采集）。pitch 单位是半音：+8 ≈ 男声变女声。
+  /// [voice] 为空走 WSOLA 变调（2.0 原逻辑）；传音色 id 则走端侧 RVC，
+  /// 但只有 iOS 16+ 且该音色模型已放入 App 沙盒 rvc 目录时才生效。
   /// 返回设备实际采集采样率（0 = 启动失败），Dart 侧据此选 Zego 帧参数。
-  Future<int> enable({double pitch = 8.0}) async {
+  Future<int> enable({double pitch = 8.0, String voice = ''}) async {
     await _hook();
     final dynamic rate = await _channel.invokeMethod<dynamic>(
       'enable',
-      <String, dynamic>{'pitch': pitch},
+      <String, dynamic>{'pitch': pitch, 'voice': voice},
     );
     if (rate is int) return rate;
     if (rate is num) return rate.toInt();
     return 0;
+  }
+
+  /// 通话中切换音色。返回 true 表示端侧模型装载成功（此时才真正 RVC 变声）。
+  Future<bool> setVoice(String voice) async {
+    await _hook();
+    try {
+      final int? ok = await _channel.invokeMethod<int>(
+        'setVoice',
+        <String, dynamic>{'voice': voice},
+      );
+      return ok == 1;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 当前设备是否支持端侧 RVC（iOS 16+）。iOS 12 返回 false。
+  Future<bool> rvcAvailable() async {
+    try {
+      final int? ok = await _channel.invokeMethod<int>('rvcAvailable');
+      return ok == 1;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// 实时改音调，范围 -12 ~ 12，0 为原声。

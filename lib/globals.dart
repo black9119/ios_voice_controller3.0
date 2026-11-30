@@ -54,6 +54,24 @@ class Globals {
   static bool useNativeVoice = false;
   static double nativeVoicePitch = 8.0; // 半音，+8 约等于男声变女声
 
+  // ======== 端侧 RVC 音色（仅在 iOS 16+ 且模型就位时生效） ========
+  /// 可选音色：id 对应 App 沙盒 Documents/rvc/<id>.mlmodelc
+  static const List<List<String>> voiceModels = <List<String>>[
+    <String>['male_youth', '男青年'],
+    <String>['female_youth', '女青年'],
+  ];
+
+  /// 当前音色 id，空字符串 = 不启用 RVC（走 WSOLA 变调）
+  static String voiceModel = '';
+  static const String _kVoiceModel = 'voice_model';
+
+  static String voiceLabel(String id) {
+    for (final List<String> m in voiceModels) {
+      if (m[0] == id) return m[1];
+    }
+    return '原声';
+  }
+
   // ======== 隐藏入口口令 ========
   static const String secretCode = '999999999';
 
@@ -75,6 +93,13 @@ class Globals {
     currentRole = prefs.getString(_kRole) ?? '';
     currentPort = prefs.getString(_kPort) ?? '副号';
     if (!ports.contains(currentPort)) currentPort = '副号';
+    voiceModel = prefs.getString(_kVoiceModel) ?? '';
+  }
+
+  static Future<void> saveVoiceModel(String id) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kVoiceModel, id);
+    voiceModel = id;
   }
 
   static Future<void> loadRole() async {

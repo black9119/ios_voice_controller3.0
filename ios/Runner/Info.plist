@@ -53,6 +53,11 @@
 	<string>需要访问通讯录以显示联系人</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>需要访问局域网以进行点对点语音通话</string>
+	<!-- AI 音色模型导入：允许 Finder/iTunes 直接拖入 Documents/rvc -->
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 	<!-- VoIP后台音频权限 -->
 	<key>UIBackgroundModes</key>
 	<array>

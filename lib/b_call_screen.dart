@@ -423,6 +423,31 @@ class _BCallScreenState extends State<BCallScreen> {
                 }),
               ),
               const SizedBox(height: 10),
+              const Divider(color: Color(0x33FFFFFF), height: 22),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: <Widget>[
+                  _chipBox(
+                    '原声',
+                    Globals.voiceModel.isEmpty,
+                    () => _selectRvcVoice(''),
+                  ),
+                  ...Globals.voiceModels.map(
+                    (List<String> m) => _chipBox(
+                      m[1],
+                      Globals.voiceModel == m[0],
+                      () => _selectRvcVoice(m[0]),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                'AI 音色仅 iOS 16+ 生效（需先导入模型）',
+                style: TextStyle(color: Color(0x66FFFFFF), fontSize: 10),
+              ),
+              const SizedBox(height: 6),
               Row(
                 children: <Widget>[
                   _chipBox(
@@ -453,6 +478,33 @@ class _BCallScreenState extends State<BCallScreen> {
           ),
         ),
       ),
+    );
+  }
+
+  /// 选择端侧 AI 音色（iOS 16+ 且模型已导入才真正生效）
+  Future<void> _selectRvcVoice(String id) async {
+    setState(() {
+      Globals.voiceModel = id;
+    });
+    await Globals.saveVoiceModel(id);
+    if (!mounted) return;
+    bool ok = false;
+    if (_zego.isPublishing) {
+      ok = await _zego.setVoiceModel(id);
+    }
+    if (!mounted) return;
+    String msg;
+    if (id.isEmpty) {
+      msg = '已切回原声（WSOLA 变调）';
+    } else if (!_zego.isPublishing) {
+      msg = '已选择 ${Globals.voiceLabel(id)}，接听后生效';
+    } else if (ok) {
+      msg = '${Globals.voiceLabel(id)} 已切换';
+    } else {
+      msg = '${Globals.voiceLabel(id)} 未生效：需 iOS 16+ 且模型已导入';
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
     );
   }
 

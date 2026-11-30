@@ -1,9 +1,13 @@
 #import "RbVoicePlugin.h"
 
+#import "RbRvc.h"
 #import "rb_wsola.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <Flutter/Flutter.h>
+
+#define RB_FRAME_OUT 960 // 20ms @48k，Zego 自定义采集的标准帧长
+#define RB_WORK_CHUNK 4800
 
 @implementation RbVoicePlugin {
   FlutterMethodChannel *_channel;
@@ -15,6 +19,17 @@
   int16_t *_out16;
   int _cap;
   int _sampleRate;
+
+  // ---- RVC 端侧变声（iOS 16+ 且模型存在才启用，否则回退 WSOLA）----
+  rb_rvc *_rvc;
+  BOOL _rvcReady;
+  NSString *_voice;
+  NSString *_modelsDir;
+  dispatch_queue_t _rvcQueue;
+  float *_pend;
+  int _pendN;
+  int _pendCap;
+  BOOL _busy;
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
@@ -24,16 +39,21 @@
   RbVoicePlugin *instance = [[RbVoicePlugin alloc] init];
   instance->_channel = channel;
   instance->_pitch = 8.0;
+  instance->_voice = @"";
+  instance->_rvcQueue = dispatch_queue_create("rb_voice.rvc", DISPATCH_QUEUE_SERIAL);
   [registrar addMethodCallDelegate:instance channel:channel];
 }
 
 - (void)handleMethodCall:(FlutterMethodCall *)call result:(FlutterResult)result {
   if ([call.method isEqualToString:@"enable"]) {
     NSNumber *pitch = nil;
+    NSString *voice = nil;
     if ([call.arguments isKindOfClass:[NSDictionary class]]) {
       pitch = ((NSDictionary *)call.arguments)[@"pitch"];
+      voice = ((NSDictionary *)call.arguments)[@"voice"];
     }
     _pitch = pitch ? pitch.doubleValue : 8.0;
+    if ([voice isKindOfClass:[NSString class]]) _voice = [voice copy];
     BOOL ok = [self startEngine];
     result(@(ok ? _sampleRate : 0));
   } else if ([call.method isEqualToString:@"setPitch"]) {
@@ -46,6 +66,16 @@
       rb_wsola_set_pitch(_shifter, (float)_pitch);
     }
     result(nil);
+  } else if ([call.method isEqualToString:@"setVoice"]) {
+    NSString *voice = @"";
+    if ([call.arguments isKindOfClass:[NSDictionary class]]) {
+      voice = ((NSDictionary *)call.arguments)[@"voice"];
+    }
+    if (![voice isKindOfClass:[NSString class]]) voice = @"";
+    [self switchVoice:voice];
+    result(@(_rvcReady ? 1 : 0));
+  } else if ([call.method isEqualToString:@"rvcAvailable"]) {
+    result(@(rb_rvc_platform_supported() ? 1 : 0));
   } else if ([call.method isEqualToString:@"stop"]) {
     [self stopEngine];
     result(nil);
@@ -53,6 +83,40 @@
     result(FlutterMethodNotImplemented);
   }
 }
+
+// ---------------- 模型目录与音色切换 ----------------
+
+- (NSString *)modelsDir {
+  if (_modelsDir) return _modelsDir;
+  NSArray<NSString *> *paths =
+      NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+  NSString *docs = paths.firstObject ?: NSTemporaryDirectory();
+  _modelsDir = [docs stringByAppendingPathComponent:@"rvc"];
+  [[NSFileManager defaultManager] createDirectoryAtPath:_modelsDir
+                            withIntermediateDirectories:YES
+                                             attributes:nil
+                                                  error:nil];
+  return _modelsDir;
+}
+
+- (void)switchVoice:(NSString *)voice {
+  if (_rvc) {
+    rb_rvc_destroy(_rvc);
+    _rvc = NULL;
+  }
+  _rvcReady = NO;
+  _voice = [voice copy] ?: @"";
+  if (!rb_rvc_platform_supported()) {
+    NSLog(@"[RbVoice] 系统低于 iOS 16，端侧变声不可用，回退 WSOLA");
+    return;
+  }
+  if (_voice.length == 0) return;
+  _rvc = rb_rvc_create([[self modelsDir] UTF8String], [_voice UTF8String]);
+  _rvcReady = (_rvc && rb_rvc_is_ready(_rvc)) ? YES : NO;
+  NSLog(@"[RbVoice] 音色 %@ 装载结果=%d", _voice, (int)_rvcReady);
+}
+
+// ---------------- 引擎启停 ----------------
 
 - (BOOL)startEngine {
   if (_running) return YES;
@@ -71,6 +135,18 @@
   if (!_engine) return NO;
 
   AVAudioInputNode *input = [_engine inputNode];
+
+  // 系统级 VPIO：自带 AEC/AGC/NS。
+  // 切到 Zego 自定义采集后，Zego 的 3A 不再作用于此链路，必须在这里补上。
+  if (@available(iOS 13.0, *)) {
+    NSError *vpErr = nil;
+    if ([input setVoiceProcessingEnabled:YES error:&vpErr]) {
+      NSLog(@"[RbVoice] VPIO 已启用（系统 AEC/AGC/NS）");
+    } else if (vpErr) {
+      NSLog(@"[RbVoice] VPIO 启用失败: %@", vpErr.localizedDescription);
+    }
+  }
+
   AVAudioFormat *fmt = [input inputFormatForBus:0];
   if (!fmt || fmt.channelCount == 0 || fmt.sampleRate <= 0) {
     _engine = nil;
@@ -86,6 +162,8 @@
     _engine = nil;
     return NO;
   }
+
+  [self switchVoice:_voice];
 
   _cap = 4096;
   _in16 = (int16_t *)calloc((size_t)_cap, sizeof(int16_t));
@@ -119,12 +197,21 @@
   return YES;
 }
 
+// ---------------- 采集回调 ----------------
+
 - (void)handleBuffer:(AVAudioPCMBuffer *)buffer {
-  if (!_shifter) return;
   int frames = (int)buffer.frameLength;
   if (frames <= 0) return;
   if (!buffer.floatChannelData) return;
   const float *src = buffer.floatChannelData[0];
+
+  // 端侧变声优先；不可用则回退 WSOLA 变调（2.0 原逻辑）
+  if (_rvcReady && _rvc) {
+    [self enqueueFloats:src count:frames];
+    return;
+  }
+
+  if (!_shifter) return;
 
   if (frames > _cap) {
     int newCap = frames * 2;
@@ -156,6 +243,75 @@
   });
 }
 
+// ---------------- RVC 工作线程 ----------------
+
+- (void)enqueueFloats:(const float *)src count:(int)frames {
+  @synchronized(self) {
+    if (_pendCap < _pendN + frames) {
+      int n = (_pendN + frames) * 2;
+      float *p = (float *)realloc(_pend, (size_t)n * sizeof(float));
+      if (!p) return;
+      _pend = p;
+      _pendCap = n;
+    }
+    memcpy(_pend + _pendN, src, (size_t)frames * sizeof(float));
+    _pendN += frames;
+    if (_busy) return;
+    _busy = YES;
+  }
+  __weak RbVoicePlugin *weakSelf = self;
+  dispatch_async(_rvcQueue, ^{
+    [weakSelf drainRvc];
+  });
+}
+
+- (void)drainRvc {
+  int guard = 0;
+  while (guard++ < 64) {
+    float in[RB_WORK_CHUNK];
+    int n = 0;
+    @synchronized(self) {
+      if (!_running || !_rvcReady || !_rvc || _pendN <= 0) {
+        _busy = NO;
+        return;
+      }
+      n = _pendN < RB_WORK_CHUNK ? _pendN : RB_WORK_CHUNK;
+      memcpy(in, _pend, (size_t)n * sizeof(float));
+      memmove(_pend, _pend + n, (size_t)(_pendN - n) * sizeof(float));
+      _pendN -= n;
+    }
+
+    float out[RB_WORK_CHUNK * 2];
+    int outN = rb_rvc_process(_rvc, in, n, out, RB_WORK_CHUNK * 2);
+    if (outN <= 0) continue;
+
+    // 切成 20ms 帧回吐，Zego 自定义采集就是这个粒度
+    int off = 0;
+    while (off < outN) {
+      int take = (outN - off < RB_FRAME_OUT) ? (outN - off) : RB_FRAME_OUT;
+      int16_t pcm[RB_FRAME_OUT];
+      for (int i = 0; i < take; i++) {
+        float v = out[off + i];
+        if (v > 0.999f) v = 0.999f;
+        if (v < -0.999f) v = -0.999f;
+        pcm[i] = (int16_t)(v * 32767.0f);
+      }
+      NSData *payload = [NSData dataWithBytes:pcm
+                                       length:(NSUInteger)take * sizeof(int16_t)];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        FlutterMethodChannel *ch = self->_channel;
+        if (ch) {
+          [ch invokeMethod:@"pcm" arguments:payload];
+        }
+      });
+      off += take;
+    }
+  }
+  @synchronized(self) {
+    _busy = NO;
+  }
+}
+
 - (void)stopEngine {
   if (_engine) {
     @try {
@@ -169,6 +325,11 @@
     rb_wsola_destroy(_shifter);
     _shifter = NULL;
   }
+  if (_rvc) {
+    rb_rvc_destroy(_rvc);
+    _rvc = NULL;
+  }
+  _rvcReady = NO;
   if (_in16) {
     free(_in16);
     _in16 = NULL;
@@ -176,6 +337,15 @@
   if (_out16) {
     free(_out16);
     _out16 = NULL;
+  }
+  @synchronized(self) {
+    if (_pend) {
+      free(_pend);
+      _pend = NULL;
+    }
+    _pendN = 0;
+    _pendCap = 0;
+    _busy = NO;
   }
   _cap = 0;
   _running = NO;

@@ -325,14 +325,28 @@ class ZegoService {
         channel: ZegoPublishChannel.Main,
       );
       RbVoice.instance.onPcm = _onNativePcm;
+      // voice 非空 → 端侧 RVC（iOS 16+ 且模型就位），否则走 WSOLA 变调
       _nativeSampleRate = await RbVoice.instance.enable(
         pitch: Globals.nativeVoicePitch,
+        voice: Globals.voiceModel,
       );
       _customCapture = _nativeSampleRate > 0;
-      debugPrint('[RbVoice] 采集启动 rate=$_nativeSampleRate');
+      debugPrint('[RbVoice] 采集启动 rate=$_nativeSampleRate voice=${Globals.voiceModel}');
     } catch (e) {
       _customCapture = false;
       debugPrint('[RbVoice] 采集启动失败: $e');
+    }
+  }
+
+  /// 通话中切换音色（iOS 16+ 才可能生效，iOS 12 上直接返回 false）
+  Future<bool> setVoiceModel(String id) async {
+    Globals.voiceModel = id;
+    if (!_customCapture) return false;
+    try {
+      return await RbVoice.instance.setVoice(id);
+    } catch (e) {
+      debugPrint('[RbVoice] 切换音色失败: $e');
+      return false;
     }
   }
 
