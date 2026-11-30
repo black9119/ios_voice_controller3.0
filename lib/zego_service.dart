@@ -1,6 +1,8 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
+import 'package:rb_voice/rb_voice.dart';
 import 'package:zego_express_engine/zego_express_engine.dart';
 
 import 'globals.dart';
@@ -21,6 +23,14 @@ class ZegoService {
   String _userId = '';
   String _streamId = '';
   bool _publishing = false;
+
+  /// 2.0 原生变声是否已接管采集
+  bool _customCapture = false;
+  int _nativeSampleRate = 48000;
+
+  /// 当前变声设置（只在推流时才会真正生效，所以要先记住，推流后补设）
+  ZegoVoiceChangerPreset? _voicePreset;
+  double? _voicePitch;
 
   /// 正在拉取的远端流，避免重复开拉
   final Set<String> _playingStreams = <String>{};
@@ -45,11 +55,12 @@ class ZegoService {
     if (_initialized) return;
     final ZegoEngineProfile profile = ZegoEngineProfile(
       Globals.zegoAppId,
-      ZegoScenario.Default,
+      ZegoScenario.Communication,
       appSign: Globals.zegoAppSign,
     );
     await ZegoExpressEngine.createEngineWithProfile(profile);
     _initialized = true;
+    await _tuneAudio();
 
     // 静态回调：必须通过类名赋值，且要在引擎创建之后注册
     ZegoExpressEngine.onRoomExtraInfoUpdate = _onRoomExtraInfoUpdate;
@@ -58,6 +69,33 @@ class ZegoService {
     ZegoExpressEngine.onPlayerStateUpdate = _onPlayerStateUpdate;
   }
 
+  /// 通话音频参数：3A + 语音码率 + 听筒路由
+  ///
+  /// 杂音/回音的根子通常在这几处：没走系统回声消除的通话模式、
+  /// 码率给太高（把底噪一起送出去）、走扬声器让对方声音又被自己的麦克风收回去。
+  Future<void> _tuneAudio() async {
+    final ZegoExpressEngine engine = ZegoExpressEngine.instance;
+    try {
+      // 通话模式：开启系统级回声消除，音量走通话音量
+      await engine.setAudioDeviceMode(ZegoAudioDeviceMode.Communication);
+
+      // 3A：回声消除 + 自动增益 + 噪声抑制
+      await engine.enableAEC(true);
+      await engine.setAECMode(ZegoAECMode.Aggressive);
+      await engine.enableANS(true);
+      await engine.setANSMode(ZegoANSMode.Medium);
+      await engine.enableTransientANS(true);
+      await engine.enableAGC(true);
+
+      // 语音流：48kbps 单声道，通话够用且底噪低
+      await engine.setAudioConfig(
+        ZegoAudioConfig.preset(ZegoAudioConfigPreset.StandardQuality),
+      );
+      debugPrint('[Zego] 音频参数已调优（通话模式 + 3A + 标准码率）');
+    } catch (e) {
+      debugPrint('[Zego] 音频参数设置失败: $e');
+    }
+  }
   /// 房间附加信息变更（信令）
   ///
   /// 不能在 Zego 的原生回调里同步再调 Zego API（重入原生 SDK 会闪退），
@@ -149,6 +187,8 @@ class ZegoService {
       await Future<void>.delayed(const Duration(milliseconds: 200));
       // 不传 canvas：只放音频，不建视频视图
       await ZegoExpressEngine.instance.startPlayingStream(streamId);
+      // 播放音量留出余量，避免扬声器过响被自己的麦克风收回去
+      await ZegoExpressEngine.instance.setPlayVolume(streamId, 80);
       debugPrint('[Zego] 开始拉流 $streamId');
     } catch (e) {
       _playingStreams.remove(streamId);
@@ -189,11 +229,22 @@ class ZegoService {
     try {
       await Future<void>.delayed(const Duration(milliseconds: 200));
       if (_publishing || _userId.isEmpty) return;
-      await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
-      await ZegoExpressEngine.instance.muteMicrophone(false);
+      // 铃声用 audioplayers 播过，音频会话可能停在「播放」态，
+      // 这里重新锁回听筒 + 通话模式，保证硬件回声消除生效
+      await ZegoExpressEngine.instance.setAudioRouteToSpeaker(false);
+      await ZegoExpressEngine.instance
+          .setAudioDeviceMode(ZegoAudioDeviceMode.Communication);
+      if (Globals.useNativeVoice) {
+        // 2.0：自定义采集。enableCustomAudioIO 必须在 startPublishingStream 之前
+        await _startNativeCapture();
+      } else {
+        await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
+        await ZegoExpressEngine.instance.muteMicrophone(false);
+      }
       await ZegoExpressEngine.instance.startPublishingStream(streamId);
       _publishing = true;
       debugPrint('[Zego] 开始推流 $streamId');
+      await _reapplyVoice();
     } catch (e) {
       _publishing = false;
       debugPrint('[Zego] 推流失败: $e');
@@ -204,6 +255,7 @@ class ZegoService {
     if (!_publishing) return;
     _publishing = false;
     try {
+      await _stopNativeCapture();
       await ZegoExpressEngine.instance.stopPublishingStream();
       debugPrint('[Zego] 停止推流 $_streamId');
     } catch (e) {
@@ -211,6 +263,139 @@ class ZegoService {
     }
   }
 
+  /// 选择变声预设（None = 原声）。未推流时先记住，接听推流后自动补上。
+  Future<void> applyVoicePreset(ZegoVoiceChangerPreset preset) async {
+    _voicePreset = preset;
+    _voicePitch = null;
+    if (!_publishing) return;
+    try {
+      // 预设和音调参数互斥，切回预设前先把音调清零，避免上一次的 pitch 盖掉预设
+      await ZegoExpressEngine.instance
+          .setVoiceChangerParam(ZegoVoiceChangerParam(0.0));
+      await ZegoExpressEngine.instance.setVoiceChangerPreset(preset);
+      debugPrint('[Zego] 变声预设 -> ${preset.name}');
+    } catch (e) {
+      debugPrint('[Zego] 变声预设设置失败: $e');
+    }
+  }
+
+  /// 用音调参数变声，pitch 取值 -12.0 ~ 12.0，0 为原声。
+  Future<void> applyVoicePitch(double pitch) async {
+    final double p = pitch.clamp(-12.0, 12.0).toDouble();
+    _voicePitch = p;
+    _voicePreset = null;
+    if (!_publishing) return;
+    try {
+      await ZegoExpressEngine.instance
+          .setVoiceChangerPreset(ZegoVoiceChangerPreset.None);
+      await ZegoExpressEngine.instance
+          .setVoiceChangerParam(ZegoVoiceChangerParam(p));
+      debugPrint('[Zego] 变声音调 -> $p');
+    } catch (e) {
+      debugPrint('[Zego] 变声音调设置失败: $e');
+    }
+  }
+
+  /// 推流成功后补设一次变声，避免采集启动把之前设置的变声冲掉
+  Future<void> _reapplyVoice() async {
+    try {
+      if (_voicePreset != null) {
+        await ZegoExpressEngine.instance.setVoiceChangerPreset(_voicePreset!);
+        debugPrint('[Zego] 补设变声预设 ${_voicePreset!.name}');
+      } else if (_voicePitch != null) {
+        await ZegoExpressEngine.instance
+            .setVoiceChangerPreset(ZegoVoiceChangerPreset.None);
+        await ZegoExpressEngine.instance
+            .setVoiceChangerParam(ZegoVoiceChangerParam(_voicePitch!));
+        debugPrint('[Zego] 补设变声音调 $_voicePitch');
+      }
+    } catch (e) {
+      debugPrint('[Zego] 补设变声失败: $e');
+    }
+  }
+
+  // ==================== 2.0 原生变声（自定义采集 + WSOLA） ====================
+
+  /// 起原生采集并把处理后的 PCM 喂回 Zego
+  Future<void> _startNativeCapture() async {
+    try {
+      await ZegoExpressEngine.instance.enableCustomAudioIO(
+        true,
+        ZegoCustomAudioConfig(ZegoAudioSourceType.Custom),
+        channel: ZegoPublishChannel.Main,
+      );
+      RbVoice.instance.onPcm = _onNativePcm;
+      _nativeSampleRate = await RbVoice.instance.enable(
+        pitch: Globals.nativeVoicePitch,
+      );
+      _customCapture = _nativeSampleRate > 0;
+      debugPrint('[RbVoice] 采集启动 rate=$_nativeSampleRate');
+    } catch (e) {
+      _customCapture = false;
+      debugPrint('[RbVoice] 采集启动失败: $e');
+    }
+  }
+
+  Future<void> _stopNativeCapture() async {
+    if (!_customCapture) return;
+    _customCapture = false;
+    try {
+      await RbVoice.instance.stop();
+      await ZegoExpressEngine.instance.enableCustomAudioIO(
+        false,
+        ZegoCustomAudioConfig(ZegoAudioSourceType.Custom),
+        channel: ZegoPublishChannel.Main,
+      );
+    } catch (e) {
+      debugPrint('[RbVoice] 采集关闭失败: $e');
+    }
+  }
+
+  /// 实时改音调：正值升调（偏女），负值降调（偏男），0 为原声
+  Future<void> setNativeVoicePitch(double semitones) async {
+    Globals.nativeVoicePitch = semitones.clamp(-12.0, 12.0).toDouble();
+    if (!_customCapture) return;
+    try {
+      await RbVoice.instance.setPitch(Globals.nativeVoicePitch);
+    } catch (e) {
+      debugPrint('[RbVoice] 改音调失败: $e');
+    }
+  }
+
+  ZegoAudioSampleRate _rateEnum(int sr) {
+    switch (sr) {
+      case 16000:
+        return ZegoAudioSampleRate.SampleRate16K;
+      case 22050:
+        return ZegoAudioSampleRate.SampleRate22K;
+      case 24000:
+        return ZegoAudioSampleRate.SampleRate24K;
+      case 32000:
+        return ZegoAudioSampleRate.SampleRate32K;
+      case 44100:
+        return ZegoAudioSampleRate.SampleRate44K;
+      default:
+        return ZegoAudioSampleRate.SampleRate48K;
+    }
+  }
+
+  /// 16bit 单声道 PCM → Zego 自定义采集通道
+  void _onNativePcm(Uint8List data) {
+    if (!_publishing || data.isEmpty) return;
+    try {
+      ZegoExpressEngine.instance.sendCustomAudioCapturePCMData(
+        data,
+        data.length,
+        ZegoAudioFrameParam(
+          _rateEnum(_nativeSampleRate),
+          ZegoAudioChannel.Mono,
+        ),
+        channel: ZegoPublishChannel.Main,
+      );
+    } catch (e) {
+      debugPrint('[RbVoice] 送帧失败: $e');
+    }
+  }
   Future<void> send(Map<String, dynamic> data) async {
     final Map<String, dynamic> payload = Map<String, dynamic>.from(data);
     payload['id'] = DateTime.now().microsecondsSinceEpoch.toString();

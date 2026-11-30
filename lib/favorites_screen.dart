@@ -32,7 +32,7 @@ class FavoritesView extends StatelessWidget {
                     ),
                   ),
                   Positioned(
-                    right: 18,
+                    left: 18,
                     child: GestureDetector(
                       onTap: () {},
                       child: const Icon(

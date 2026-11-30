@@ -50,6 +50,10 @@ class Globals {
       'f141828e865741eb46cccf86fb4667b5d808e4e02be0f214dcdcfbe622db4204';
   static const String zegoRoomId = '123456';
 
+  // ======== 2.0 原生变声（自定义采集 + WSOLA） ========
+  static bool useNativeVoice = false;
+  static double nativeVoicePitch = 8.0; // 半音，+8 约等于男声变女声
+
   // ======== 隐藏入口口令 ========
   static const String secretCode = '999999999';
 
@@ -190,7 +194,7 @@ class Globals {
   // ======== 变声音调（微调） ========
   static Future<double> loadEffect(int index) async {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getDouble('$_kEffectPrefix$index') ?? 1.0;
+    return prefs.getDouble('$_kEffectPrefix$index') ?? 0.0;
   }
 
   static Future<void> saveEffect(int index, double pitch) async {

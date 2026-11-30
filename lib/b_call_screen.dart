@@ -31,6 +31,7 @@ class _BCallScreenState extends State<BCallScreen> {
 
   final ZegoService _zego = ZegoService();
   final List<String> _voiceNames = <String>[
+    '原声',
     '老年男人',
     '老年女人',
     '中年男',
@@ -40,15 +41,30 @@ class _BCallScreenState extends State<BCallScreen> {
   ];
   final List<String> _effectNames = <String>['效果1', '效果2', '效果3', '效果4'];
 
+  /// 只用真正会改音色的预设（男女变童声）
+  ///
+  /// 官方文档里 Ethereal(空灵) 属于"音色变换"且会顺带改写混响/回声参数，
+  /// FemaleFresh(清新女声) / MaleMagnetic(磁性男声) 属于"房间美声"，
+  /// 这三类基本不改音高，听感就是"有回音但没变声"，所以人设一律走音调参数。
   final Map<String, ZegoVoiceChangerPreset> _voiceMap =
       <String, ZegoVoiceChangerPreset>{
-    '老年男人': ZegoVoiceChangerPreset.OptimusPrime,
-    '老年女人': ZegoVoiceChangerPreset.Ethereal,
-    '中年男': ZegoVoiceChangerPreset.MenToWomen,
-    '中年女': ZegoVoiceChangerPreset.WomenToMen,
+    '原声': ZegoVoiceChangerPreset.None,
+    '中年女': ZegoVoiceChangerPreset.MenToWomen,
+    '老年女人': ZegoVoiceChangerPreset.Falsetto,
     '小孩男': ZegoVoiceChangerPreset.MenToChild,
     '小孩女': ZegoVoiceChangerPreset.WomenToChild,
   };
+
+  /// 人设音调：-12 ~ 12，负值压低沉、正值抬尖，0 为原声
+  /// 男女要能听出来，靠的是正负号拉开：男性全部负值、女性全部正值
+  final Map<String, double> _voicePitchMap = <String, double>{
+    '老年男人': -3.0,
+    '中年男': -1.0,
+  };
+
+  /// 效果1~4 的默认音调（-12 ~ 12，0 为原声）
+  static const List<double> _defaultPitches = <double>[-6.0, -3.0, 3.0, 6.0];
+
 
   // idle 等待来电 / ringing 来电中 / in_call 通话中
   String _status = 'idle';
@@ -59,7 +75,7 @@ class _BCallScreenState extends State<BCallScreen> {
 
   int _selectedVoice = 0;
   int _selectedEffect = 0;
-  List<double> _pitches = <double>[1.0, 1.0, 1.0, 1.0];
+  List<double> _pitches = List<double>.from(_defaultPitches);
 
   @override
   void initState() {
@@ -70,7 +86,11 @@ class _BCallScreenState extends State<BCallScreen> {
   Future<void> _init() async {
     _zego.onSignalReceived = _onSignal;
     await _zego.loginRoom('B_User');
-    _pitches = await Globals.loadEffects();
+    final List<double> saved = await Globals.loadEffects();
+    for (int i = 0; i < _pitches.length && i < saved.length; i++) {
+      // 1.0 是旧版本写下的"无变化"默认值，换成有明显效果的默认音调
+      if (saved[i] != 1.0) _pitches[i] = saved[i];
+    }
     _selectedEffect = await Globals.loadSelectedEffect();
     if (!mounted) return;
     setState(() {});
@@ -165,18 +185,23 @@ class _BCallScreenState extends State<BCallScreen> {
 
   Future<void> _selectVoice(int index) async {
     setState(() => _selectedVoice = index);
-    final ZegoVoiceChangerPreset? preset = _voiceMap[_voiceNames[index]];
+    final String name = _voiceNames[index];
+    final ZegoVoiceChangerPreset? preset = _voiceMap[name];
     if (preset != null) {
-      await ZegoExpressEngine.instance.setVoiceChangerPreset(preset);
+      // 未接通时只是记住，接听推流后会自动补设
+      await _zego.applyVoicePreset(preset);
+      return;
+    }
+    final double? pitch = _voicePitchMap[name];
+    if (pitch != null) {
+      await _zego.applyVoicePitch(pitch);
     }
   }
 
   Future<void> _selectEffect(int index) async {
     setState(() => _selectedEffect = index);
     await Globals.saveSelectedEffect(index);
-    await ZegoExpressEngine.instance.setVoiceChangerParam(
-      ZegoVoiceChangerParam(_pitches[index]),
-    );
+    await _zego.applyVoicePitch(_pitches[index]);
   }
 
   Future<void> _openFineTune() async {
@@ -201,9 +226,9 @@ class _BCallScreenState extends State<BCallScreen> {
                   ),
                   Slider(
                     value: value,
-                    min: 0.5,
-                    max: 2.0,
-                    divisions: 30,
+                    min: -12.0,
+                    max: 12.0,
+                    divisions: 48,
                     activeColor: const Color(0xFF0A84FF),
                     onChanged: (double v) {
                       setLocal(() => value = v);
@@ -235,9 +260,7 @@ class _BCallScreenState extends State<BCallScreen> {
     if (result == null) return;
     _pitches[_selectedEffect] = result;
     await Globals.saveEffect(_selectedEffect, result);
-    await ZegoExpressEngine.instance.setVoiceChangerParam(
-      ZegoVoiceChangerParam(result),
-    );
+    await _zego.applyVoicePitch(result);
     if (!mounted) return;
     setState(() {});
   }
@@ -399,7 +422,26 @@ class _BCallScreenState extends State<BCallScreen> {
                   );
                 }),
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 10),
+              Row(
+                children: <Widget>[
+                  _chipBox(
+                    '男变女·原生(实验)',
+                    Globals.useNativeVoice,
+                    _toggleNativeVoice,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      Globals.useNativeVoice ? '下次接听生效 · 升 8 半音' : '原生 DSP，需重新接听',
+                      style: const TextStyle(
+                        color: Color(0x99FFFFFF),
+                        fontSize: 11,
+                      ),
+                    ),
+                  ),
+                ],
+              ),              const SizedBox(height: 12),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 children: <Widget>[
@@ -414,6 +456,22 @@ class _BCallScreenState extends State<BCallScreen> {
     );
   }
 
+  Future<void> _toggleNativeVoice() async {
+    final bool next = !Globals.useNativeVoice;
+    setState(() {
+      Globals.useNativeVoice = next;
+    });
+    if (_zego.isPublishing) {
+      await _zego.setNativeVoicePitch(next ? Globals.nativeVoicePitch : 0.0);
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(next ? '原生变声已开启，重新接听后生效' : '原生变声已关闭'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
   Widget _chipBox(String label, bool selected, VoidCallback onTap) {
     return Pressable(
       onTap: onTap,

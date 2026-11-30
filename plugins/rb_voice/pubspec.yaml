@@ -1,0 +1,18 @@
+name: rb_voice
+description: "iOS 端变声：AVAudioEngine 采集 + WSOLA 音调迁移，PCM 回吐给 Dart 交给 Zego 自定义采集通道"
+version: 1.0.0
+publish_to: 'none'
+
+environment:
+  sdk: '>=3.2.0 <4.0.0'
+  flutter: '>=3.3.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      ios:
+        pluginClass: RbVoicePlugin
