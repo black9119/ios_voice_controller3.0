@@ -298,6 +298,9 @@ class ZegoService {
 
   /// 推流成功后补设一次变声，避免采集启动把之前设置的变声冲掉
   Future<void> _reapplyVoice() async {
+    // 自定义采集链路里的变声由原生 RbVoice（WSOLA/RVC）负责，
+    // Zego 自带的变声器不能再叠一遍，否则音调会被抬两次
+    if (_customCapture) return;
     try {
       if (_voicePreset != null) {
         await ZegoExpressEngine.instance.setVoiceChangerPreset(_voicePreset!);
