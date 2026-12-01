@@ -287,9 +287,12 @@ static void rb_log_footprint(NSString *tag) {
 - (void)applySessionCategory {
   NSError *err = nil;
   AVAudioSession *session = [AVAudioSession sharedInstance];
+  // DefaultToSpeaker：来电阶段预热引擎时，铃声仍然从扬声器外放，
+  // 不会被 playAndRecord 默认的听筒路由闷成很小的声音
   [session setCategory:AVAudioSessionCategoryPlayAndRecord
                    mode:AVAudioSessionModeVoiceChat
-                options:AVAudioSessionCategoryOptionAllowBluetooth
+                options:(AVAudioSessionCategoryOptionAllowBluetooth |
+                         AVAudioSessionCategoryOptionDefaultToSpeaker)
                   error:&err];
   [session setPreferredSampleRate:48000.0 error:nil];
   [session setPreferredIOBufferDuration:0.01 error:nil];
