@@ -67,9 +67,8 @@ static void rb_log_footprint(NSString *tag) {
   struct task_vm_info vm;
   mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
   if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &cnt) == KERN_SUCCESS) {
-    rb_flog(@"内存%@ footprint=%.0fMB 峰值=%.0fMB",
-            tag, (double)vm.phys_footprint / 1048576.0,
-            (double)vm.phys_footprint_peak / 1048576.0);
+    rb_flog(@"内存%@ footprint=%.0fMB（iPhone XR 可用上限约 1.4GB）",
+            tag, (double)vm.phys_footprint / 1048576.0);
   }
 }
 
