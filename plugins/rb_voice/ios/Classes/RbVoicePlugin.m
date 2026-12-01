@@ -26,6 +26,7 @@
   NSString *_voice;
   NSString *_modelsDir;
   dispatch_queue_t _rvcQueue;
+  dispatch_queue_t _engineQueue;
   float *_pend;
   int _pendN;
   int _pendCap;
@@ -44,6 +45,7 @@
   instance->_pitch = 8.0;
   instance->_voice = @"";
   instance->_rvcQueue = dispatch_queue_create("rb_voice.rvc", DISPATCH_QUEUE_SERIAL);
+  instance->_engineQueue = dispatch_queue_create("rb_voice.engine", DISPATCH_QUEUE_SERIAL);
   [registrar addMethodCallDelegate:instance channel:channel];
 }
 
@@ -57,26 +59,42 @@
     }
     _pitch = pitch ? pitch.doubleValue : 8.0;
     if ([voice isKindOfClass:[NSString class]]) _voice = [voice copy];
-    BOOL ok = [self startEngine];
-    result(@(ok ? _sampleRate : 0));
+    // 起引擎绝不能占着主线程：VPIO 的 setVoiceProcessingEnabled 内部会走
+    // AVFCapture 的全局设备注册锁，和 Zego 的音频/设备枚举撞上会主线程死锁，
+    // 表现就是接听瞬间被系统 watchdog 杀掉（闪退）
+    dispatch_async(_engineQueue, ^{
+      BOOL ok = [self startEngine];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        result(@(ok ? self->_sampleRate : 0));
+      });
+    });
   } else if ([call.method isEqualToString:@"setPitch"]) {
     NSNumber *pitch = nil;
     if ([call.arguments isKindOfClass:[NSDictionary class]]) {
       pitch = ((NSDictionary *)call.arguments)[@"pitch"];
     }
     _pitch = pitch ? pitch.doubleValue : 8.0;
-    if (_shifter) {
-      rb_wsola_set_pitch(_shifter, (float)_pitch);
-    }
-    result(nil);
+    dispatch_async(_engineQueue, ^{
+      if (self->_shifter) {
+        rb_wsola_set_pitch(self->_shifter, (float)self->_pitch);
+      }
+      dispatch_async(dispatch_get_main_queue(), ^{
+        result(nil);
+      });
+    });
   } else if ([call.method isEqualToString:@"setVoice"]) {
     NSString *voice = @"";
     if ([call.arguments isKindOfClass:[NSDictionary class]]) {
       voice = ((NSDictionary *)call.arguments)[@"voice"];
     }
     if (![voice isKindOfClass:[NSString class]]) voice = @"";
-    [self switchVoice:voice];
-    result(@(_rvcReady ? 1 : 0));
+    // 切音色要编译/装载模型，放后台队列，别卡主线程
+    dispatch_async(_rvcQueue, ^{
+      [self switchVoice:voice];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        result(@(self->_rvcReady ? 1 : 0));
+      });
+    });
   } else if ([call.method isEqualToString:@"rvcAvailable"]) {
     result(@(rb_rvc_platform_supported() ? 1 : 0));
   } else if ([call.method isEqualToString:@"voiceReady"]) {
@@ -96,8 +114,12 @@
       });
     });
   } else if ([call.method isEqualToString:@"stop"]) {
-    [self stopEngine];
-    result(nil);
+    dispatch_async(_engineQueue, ^{
+      [self stopEngine];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        result(nil);
+      });
+    });
   } else {
     result(FlutterMethodNotImplemented);
   }
