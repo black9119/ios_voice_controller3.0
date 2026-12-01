@@ -2,6 +2,7 @@
 
 #import "RbRvc.h"
 #import "rb_wsola.h"
+#import "rb_ns.h"
 
 #import <AVFoundation/AVFoundation.h>
 #import <Flutter/Flutter.h>
@@ -17,6 +18,10 @@
   double _pitch;
   int16_t *_in16;
   int16_t *_out16;
+  float *_nsBuf;        // 降噪后的浮点帧，WSOLA / RVC 共用
+  rb_ns *_ns;           // 降噪上下文：升调会把底噪一起抬起来，必须先在源头压掉
+  int _nsOn;
+  int _nsLevel;
   int _cap;
   int _sampleRate;
 
@@ -44,6 +49,8 @@
   instance->_channel = channel;
   instance->_pitch = 8.0;
   instance->_voice = @"";
+  instance->_nsOn = 1;      // 默认开降噪
+  instance->_nsLevel = 1;
   instance->_rvcQueue = dispatch_queue_create("rb_voice.rvc", DISPATCH_QUEUE_SERIAL);
   instance->_engineQueue = dispatch_queue_create("rb_voice.engine", DISPATCH_QUEUE_SERIAL);
   [registrar addMethodCallDelegate:instance channel:channel];
@@ -111,6 +118,29 @@
       [self switchVoice:voice];
       dispatch_async(dispatch_get_main_queue(), ^{
         result(@(self->_rvcReady ? 1 : 0));
+      });
+    });
+  } else if ([call.method isEqualToString:@"setDenoise"]) {
+    NSNumber *on = nil;
+    NSNumber *level = nil;
+    if ([call.arguments isKindOfClass:[NSDictionary class]]) {
+      on = ((NSDictionary *)call.arguments)[@"on"];
+      level = ((NSDictionary *)call.arguments)[@"level"];
+    }
+    if (on) _nsOn = on.intValue > 0 ? 1 : 0;
+    if (level) {
+      int lv = level.intValue;
+      if (lv < 0) lv = 0;
+      if (lv > 2) lv = 2;
+      _nsLevel = lv;
+    }
+    dispatch_async(_engineQueue, ^{
+      if (self->_ns) {
+        rb_ns_set_enabled(self->_ns, self->_nsOn);
+        rb_ns_set_level(self->_ns, self->_nsLevel);
+      }
+      dispatch_async(dispatch_get_main_queue(), ^{
+        result(nil);
       });
     });
   } else if ([call.method isEqualToString:@"stop"]) {
@@ -214,9 +244,21 @@
 
   [self switchVoice:_voice];
 
+  // 降噪：放在 WSOLA / RVC 之前，先把底噪压掉，升调后就不会连底噪一起放大
+  if (_ns) {
+    rb_ns_destroy(_ns);
+    _ns = NULL;
+  }
+  _ns = rb_ns_create(_sampleRate);
+  if (_ns) {
+    rb_ns_set_enabled(_ns, _nsOn ? 1 : 0);
+    rb_ns_set_level(_ns, _nsLevel);
+  }
+
   _cap = 4096;
   _in16 = (int16_t *)calloc((size_t)_cap, sizeof(int16_t));
   _out16 = (int16_t *)calloc((size_t)_cap, sizeof(int16_t));
+  _nsBuf = (float *)calloc((size_t)_cap, sizeof(float));
 
   __weak RbVoicePlugin *weakSelf = self;
   [input installTapOnBus:0
@@ -254,26 +296,34 @@
   if (!buffer.floatChannelData) return;
   const float *src = buffer.floatChannelData[0];
 
-  // 端侧变声优先；不可用则回退 WSOLA 变调（2.0 原逻辑）
-  if (_rvcReady && _rvc) {
-    [self enqueueFloats:src count:frames];
-    return;
+  // 降噪在源头做：WSOLA 升调会把底噪一起抬上去，RVC 也一样
+  const float *proc = src;
+  if (_ns && _nsBuf) {
+    rb_ns_process(_ns, src, _nsBuf, frames);
+    proc = _nsBuf;
   }
-
-  if (!_shifter) return;
 
   if (frames > _cap) {
     int newCap = frames * 2;
     int16_t *a = (int16_t *)realloc(_in16, (size_t)newCap * sizeof(int16_t));
     int16_t *b = (int16_t *)realloc(_out16, (size_t)newCap * sizeof(int16_t));
-    if (!a || !b) return;
+    float *c = (float *)realloc(_nsBuf, (size_t)newCap * sizeof(float));
+    if (!a || !b || !c) return;
     _in16 = a;
     _out16 = b;
+    _nsBuf = c;
     _cap = newCap;
   }
 
+  if (_rvcReady && _rvc) {
+    [self enqueueFloats:proc count:frames];
+    return;
+  }
+
+  if (!_shifter) return;
+
   for (int i = 0; i < frames; i++) {
-    float v = src[i];
+    float v = proc[i];
     if (v > 0.999f) v = 0.999f;
     if (v < -0.999f) v = -0.999f;
     _in16[i] = (int16_t)(v * 32767.0f);
@@ -417,6 +467,14 @@
     }
   }
   _rvcReady = NO;
+  if (_ns) {
+    rb_ns_destroy(_ns);
+    _ns = NULL;
+  }
+  if (_nsBuf) {
+    free(_nsBuf);
+    _nsBuf = NULL;
+  }
   if (_in16) {
     free(_in16);
     _in16 = NULL;
