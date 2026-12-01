@@ -5,6 +5,12 @@
 //   2) 再把拉长后的信号按 p 倍速重采样读回来（音高 ×p、时长复原）
 // 重采样会把共振峰一起搬移，所以男声抬 8 个半音后不再只是“捏着嗓子”，
 // 声道特征也跟着变化 —— 这就是纯 pitch 参数做不到男女区分的原因。
+//
+// v2.1（对齐 Win 端调音台）：三处修复
+//   a) 相似度搜索窗 ±64 → ±512：64 个样本连 125Hz 的一个周期（384 样本）都盖不住，
+//      拼接口相位对不上，每 256 样本一次不连续 → 187Hz 嗡嗡“机器嗓”
+//   b) 升调前加 4 阶巴特沃斯抗混叠低通：直接抽取会把高频折叠成金属味杂音
+//   c) 读指针线性插值 → Catmull-Rom 三次插值：高频失真变小
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -16,15 +22,23 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define GRAIN  512
-#define HOP    256
-#define OV     (GRAIN - HOP)
-#define SMAX   64
-#define IN_CAP 8192
-#define ST_CAP 8192
+#define GRAIN   512
+#define HOP     256
+#define OV      (GRAIN - HOP)
+#define SMAX    512           // 相似度搜索半径（原 64，48k 下只有 1.3ms）
+#define SSTEP   2             // 粗搜步长，命中后再 ±1 精搜
+#define IN_CAP  8192
+#define ST_CAP  8192
 #define OLA_CAP (GRAIN + HOP + 64)
+#define PRE_ROLL (SMAX + 64)  // 压缩时保留的前置样本，保证搜索负半轴有货
+
+typedef struct {
+    double b0, b1, b2, a1, a2;
+    double x1, x2, y1, y2;
+} rb_bq;
 
 struct rb_wsola {
+    int fs;
     double p;
     double ha;
 
@@ -44,10 +58,40 @@ struct rb_wsola {
     float *tmpl;
     float hann[GRAIN];
     int primed;
+
+    int lpOn;
+    double lpFc;
+    rb_bq lp1;
+    rb_bq lp2;
 };
 
+// ---------------- 双二阶（Direct Form I）----------------
+
+static void bq_lowpass(rb_bq *f, double fc, double fs, double q) {
+    double w0 = 2.0 * M_PI * fc / fs;
+    double cw = cos(w0), sw = sin(w0);
+    double alpha = sw / (2.0 * q);
+    double a0 = 1.0 + alpha;
+    f->b0 = ((1.0 - cw) * 0.5) / a0;
+    f->b1 = (1.0 - cw) / a0;
+    f->b2 = f->b0;
+    f->a1 = (-2.0 * cw) / a0;
+    f->a2 = (1.0 - alpha) / a0;
+    f->x1 = f->x2 = f->y1 = f->y2 = 0.0;
+}
+
+static double bq_run(rb_bq *f, double x) {
+    double y = f->b0 * x + f->b1 * f->x1 + f->b2 * f->x2
+             - f->a1 * f->y1 - f->a2 * f->y2;
+    f->x2 = f->x1;
+    f->x1 = x;
+    f->y2 = f->y1;
+    f->y1 = y;
+    return y;
+}
+
 static void compact_in(rb_wsola *c) {
-    int shift = (int)c->prevPos - 128;
+    int shift = (int)c->prevPos - PRE_ROLL;
     if (shift <= 0) return;
     if ((int)c->analysisPos < shift) shift = (int)c->analysisPos;
     if (shift <= 0) return;
@@ -74,9 +118,25 @@ static void emit_to_st(rb_wsola *c) {
     c->stLen += HOP;
 }
 
+// 在 [nominal - SMAX, nominal + SMAX] 里找与模板最相似的起点：
+// 先用步长 2 粗搜，再在最好点 ±1 精搜（比逐点搜省一半算力，精度不丢）
+static double corr_at(rb_wsola *c, int base, double ex) {
+    if (base < 0 || base + GRAIN > c->inLen) return -1e30;
+    double acc = 0.0, ea = 0.0;
+    const float *a = c->inBuf + base;
+    const float *t = c->tmpl;
+    for (int i = 0; i < OV; i++) {
+        double v = (double)a[i];
+        acc += v * (double)t[i];
+        ea += v * v;
+    }
+    if (ea < 1e-9) return -1e30;
+    return acc / sqrt(ea * ex);
+}
+
 static int gen_hop(rb_wsola *c) {
     double nominal = c->analysisPos;
-    if ((int)(nominal + GRAIN + SMAX) + 2 > c->inLen) return 0;
+    if ((int)(nominal + GRAIN + SMAX) + 4 > c->inLen) return 0;
 
     int bestD = 0;
     if (c->primed) {
@@ -86,20 +146,25 @@ static int gen_hop(rb_wsola *c) {
             ex += t * t;
         }
         if (ex < 1e-9) ex = 1e-9;
+
+        int coarse = 0;
         double best = -1e30;
-        for (int d = -SMAX; d <= SMAX; d++) {
-            int s = (int)nominal + d;
-            if (s < 0 || s + GRAIN > c->inLen) continue;
-            double acc = 0.0, ea = 0.0;
-            for (int i = 0; i < OV; i++) {
-                double a = (double)c->inBuf[s + i];
-                acc += a * (double)c->tmpl[i];
-                ea += a * a;
-            }
-            if (ea < 1e-9) continue;
-            double score = acc / sqrt(ea * ex);
-            if (score > best) { best = score; bestD = d; }
+        for (int d = -SMAX; d <= SMAX; d += SSTEP) {
+            double sc = corr_at(c, (int)nominal + d, ex);
+            if (sc > best) { best = sc; coarse = d; }
         }
+        if (best < -1e29) {
+            bestD = 0;
+        } else {
+            bestD = coarse;
+            for (int d = coarse - 1; d <= coarse + 1; d += 2) {
+                if (d == coarse) continue;
+                double sc = corr_at(c, (int)nominal + d, ex);
+                if (sc > best) { best = sc; bestD = d; }
+            }
+        }
+    } else {
+        bestD = 0;
     }
 
     int gs = (int)nominal + bestD;
@@ -146,7 +211,7 @@ rb_wsola *rb_wsola_create(int sample_rate, float semis) {
     for (int i = 0; i < GRAIN; i++) {
         c->hann[i] = 0.5f - 0.5f * (float)cos(2.0 * M_PI * (double)i / (double)GRAIN);
     }
-    (void)sample_rate;
+    c->fs = sample_rate > 0 ? sample_rate : 48000;
     rb_wsola_set_pitch(c, semis);
     return c;
 }
@@ -160,6 +225,22 @@ void rb_wsola_set_pitch(rb_wsola *c, float semis) {
     if (p > 2.0) p = 2.0;
     c->p = p;
     c->ha = (double)HOP / p;
+
+    // 只有升调（抽取读取）才需要抗混叠；截止放在 0.4*fs/p，
+    // 留出一段过渡带，避免把有用的高频一起削掉
+    if (p > 1.02) {
+        double fc = 0.40 * (double)c->fs / p;
+        double cap = 0.42 * (double)c->fs;
+        if (fc > cap) fc = cap;
+        if (fc < 300.0) fc = 300.0;
+        c->lpOn = 1;
+        c->lpFc = fc;
+        // 两节 RBJ 低通级联 = 4 阶巴特沃斯
+        bq_lowpass(&c->lp1, fc, (double)c->fs, 0.541196100146197);
+        bq_lowpass(&c->lp2, fc, (double)c->fs, 1.306562964876377);
+    } else {
+        c->lpOn = 0;
+    }
 }
 
 void rb_wsola_reset(rb_wsola *c) {
@@ -176,6 +257,8 @@ void rb_wsola_reset(rb_wsola *c) {
     c->stLen = 0;
     c->stRead = 0.0;
     c->primed = 0;
+    c->lp1.x1 = c->lp1.x2 = c->lp1.y1 = c->lp1.y2 = 0.0;
+    c->lp2.x1 = c->lp2.x2 = c->lp2.y1 = c->lp2.y2 = 0.0;
 }
 
 int rb_wsola_process(rb_wsola *c, const int16_t *in, int frames, int16_t *out) {
@@ -185,26 +268,43 @@ int rb_wsola_process(rb_wsola *c, const int16_t *in, int frames, int16_t *out) {
         if (c->inLen + frames > IN_CAP) compact_in(c);
         int room = IN_CAP - c->inLen;
         int n = frames < room ? frames : room;
-        for (int i = 0; i < n; i++) {
-            c->inBuf[c->inLen + i] = (float)in[i] * (1.0f / 32768.0f);
+        if (c->lpOn) {
+            for (int i = 0; i < n; i++) {
+                double x = (double)in[i] * (1.0 / 32768.0);
+                x = bq_run(&c->lp1, x);
+                x = bq_run(&c->lp2, x);
+                c->inBuf[c->inLen + i] = (float)x;
+            }
+        } else {
+            for (int i = 0; i < n; i++) {
+                c->inBuf[c->inLen + i] = (float)in[i] * (1.0f / 32768.0f);
+            }
         }
         c->inLen += n;
     }
 
     for (int n = 0; n < frames; n++) {
         int guard = 0;
-        while ((double)(c->stLen - 1) - c->stRead < 1.0 && guard++ < 12) {
+        while ((double)(c->stLen - 2) - c->stRead < 1.0 && guard++ < 16) {
             if (!gen_hop(c)) break;
         }
         double pos = c->stRead;
-        if (pos + 1.0 >= (double)c->stLen) {
+        if (pos + 2.0 >= (double)c->stLen) {
             out[n] = 0;
             c->stRead += c->p;
             continue;
         }
         int idx = (int)pos;
-        double f = pos - (double)idx;
-        double v = (double)c->stBuf[idx] * (1.0 - f) + (double)c->stBuf[idx + 1] * f;
+        double t = pos - (double)idx;
+        double p0 = idx > 0 ? (double)c->stBuf[idx - 1] : (double)c->stBuf[idx];
+        double p1 = (double)c->stBuf[idx];
+        double p2 = (double)c->stBuf[idx + 1];
+        double p3 = (double)c->stBuf[idx + 2];
+        // Catmull-Rom
+        double v = 0.5 * ((2.0 * p1)
+                          + (-p0 + p2) * t
+                          + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t
+                          + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t * t * t);
         if (v > 0.999) v = 0.999;
         if (v < -0.999) v = -0.999;
         out[n] = (int16_t)(v * 32767.0);
