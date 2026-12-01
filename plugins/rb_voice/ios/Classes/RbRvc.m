@@ -26,6 +26,9 @@
 #define RB_RVC_CHUNK_OUT 4800
 #define RB_RVC_HOP_OUT 3840
 #define RB_RVC_RING 96000 // 2s @48k，够抖动用
+#define RB_RVC_OUT48 5760 // 120ms @48k（= 4800@40k × 1.2）
+#define RB_RVC_OVL48 1920 // 40ms @48k 交叉淡化重叠
+#define RB_RVC_HOP48 3840 // 80ms @48k 每块推进量
 
 struct rb_rvc {
   __unsafe_unretained MLModel *model;
@@ -49,6 +52,11 @@ struct rb_rvc {
   // 上一次块的尾窗（40ms @48k），用于重叠交叉淡化
   float *tail;
   int tailLen;
+
+  // 推理/重采样用的堆缓冲（音频线程栈很紧，不放栈上）
+  float *out40;
+  float *up48;
+  float prevLast; // 40k 上一块最后一个样本，插值时补末尾
 
   int ready;
 };
@@ -257,18 +265,20 @@ static int rb_down48to16(const float *in, int n48, float *out16, int cap16) {
   return n16;
 }
 
-// 40k -> 48k：线性插值（1.2 倍）
-static void rb_up40to48(const float *in, int n40, float *out48, int *pos) {
-  int p = *pos;
-  for (int i = 0; i < n40; i++) {
-    float t = (float)i * 40000.0f / 48000.0f;
+// 40k -> 48k：线性插值，1.2 倍上采样（4800 -> 5760），末尾样本用上一块尾值补
+static int rb_up40to48(rb_rvc *c, const float *in40, int n40, float *out48) {
+  int n48 = (int)(((long long)n40 * RB_RVC_SR_HW) / RB_RVC_SR_OUT);
+  for (int i = 0; i < n48; i++) {
+    float t = (float)i * (float)RB_RVC_SR_OUT / (float)RB_RVC_SR_HW;
     int idx = (int)t;
-    float frac = t - idx;
-    float a = in[idx];
-    float b = in[idx + 1 < n40 ? idx + 1 : idx];
-    out48[p++] = a + (b - a) * frac;
+    if (idx >= n40) idx = n40 - 1;
+    float frac = t - (float)idx;
+    float a = in40[idx];
+    float b = (idx + 1 < n40) ? in40[idx + 1] : c->prevLast;
+    out48[i] = a + (b - a) * frac;
   }
-  *pos = p;
+  if (n40 > 0) c->prevLast = in40[n40 - 1];
+  return n48;
 }
 
 // ---------------- 对外接口 ----------------
@@ -281,8 +291,11 @@ rb_rvc *rb_rvc_create(const char *modelsDir, const char *voice) {
   c->b16Cap = 16000;
   c->b16 = (float *)calloc((size_t)c->b16Cap, sizeof(float));
   c->ring = (float *)calloc(RB_RVC_RING, sizeof(float));
-  c->tailLen = RB_RVC_HOP_OUT;
+  c->tailLen = RB_RVC_OVL48;
   c->tail = (float *)calloc((size_t)c->tailLen, sizeof(float));
+  c->out40 = (float *)calloc(RB_RVC_CHUNK_OUT, sizeof(float));
+  c->up48 = (float *)calloc(RB_RVC_OUT48, sizeof(float));
+  c->prevLast = 0.0f;
   c->ringR = 0;
   c->ringW = 0;
   if (!rb_rvc_platform_supported()) {
@@ -334,31 +347,29 @@ int rb_rvc_process(rb_rvc *ctx, const float *in48, int frames, float *out48, int
   }
 
   // 3) 按 120ms 窗口 + 80ms 步进推理
-  float out40[RB_RVC_CHUNK_OUT];
-  float up48[RB_RVC_CHUNK_OUT + RB_RVC_CHUNK_OUT / 2];
   while (ctx->b16Frames >= RB_RVC_CHUNK_IN) {
-    if (!rb_predict(ctx, ctx->b16, out40)) {
+    if (!rb_predict(ctx, ctx->b16, ctx->out40)) {
       ctx->b16Frames = 0; // 推理失败，丢弃避免堆积
       break;
     }
-    int pos = 0;
-    rb_up40to48(out40, RB_RVC_CHUNK_OUT, up48, &pos);
+    int n48 = rb_up40to48(ctx, ctx->out40, RB_RVC_CHUNK_OUT, ctx->up48);
+    if (n48 < RB_RVC_OVL48 + RB_RVC_HOP48) {
+      ctx->b16Frames = 0;
+      break;
+    }
 
-    // 40ms 重叠段交叉淡化，其余直接输出
-    int hop = RB_RVC_HOP_OUT;
-    for (int i = 0; i < ctx->tailLen && i < pos; i++) {
-      float t = (float)i / (float)ctx->tailLen;
-      up48[i] = ctx->tail[i] * (1.0f - t) + up48[i] * t;
+    // 前 40ms 与上一块尾窗交叉淡化，之后 80ms 是新内容
+    for (int i = 0; i < RB_RVC_OVL48; i++) {
+      float t = (float)i / (float)RB_RVC_OVL48;
+      ctx->up48[i] = ctx->tail[i] * (1.0f - t) + ctx->up48[i] * t;
     }
-    // 只输出 80ms，保证每次推进量等于步进
-    int outN = pos - ctx->tailLen;
-    if (outN > hop) outN = hop;
-    float *seg = up48 + ctx->tailLen;
-    rb_ring_push(ctx, seg, outN);
+    rb_ring_push(ctx, ctx->up48 + RB_RVC_OVL48, RB_RVC_HOP48);
+
     // 更新尾窗：本块最后 40ms
-    for (int i = 0; i < ctx->tailLen; i++) {
-      ctx->tail[i] = up48[pos - ctx->tailLen + i];
+    for (int i = 0; i < RB_RVC_OVL48; i++) {
+      ctx->tail[i] = ctx->up48[n48 - RB_RVC_OVL48 + i];
     }
+
     memmove(ctx->b16, ctx->b16 + RB_RVC_HOP_IN,
             (size_t)(ctx->b16Frames - RB_RVC_HOP_IN) * sizeof(float));
     ctx->b16Frames -= RB_RVC_HOP_IN;
@@ -384,6 +395,8 @@ void rb_rvc_destroy(rb_rvc *ctx) {
   free(ctx->b16);
   free(ctx->ring);
   free(ctx->tail);
+  free(ctx->out40);
+  free(ctx->up48);
   free(ctx->voiceName);
   free(ctx);
 }

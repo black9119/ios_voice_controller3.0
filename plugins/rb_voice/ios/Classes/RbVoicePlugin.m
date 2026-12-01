@@ -30,6 +30,9 @@
   int _pendN;
   int _pendCap;
   BOOL _busy;
+  int _rvcDropped;      // 因推理跟不上被丢弃的样本数
+  double _rvcMsTotal;   // 累计推理耗时，用于算 RTF
+  int _rvcBlocks;
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
@@ -117,22 +120,27 @@
 
 - (void)switchVoice:(NSString *)voice {
   NSString *v = voice ?: @"";
-  // 同一个音色已经装载成功就直接复用，避免接听时又编译一遍 230MB 模型
-  if (v.length > 0 && _rvcReady && _rvc && [_voice isEqualToString:v]) return;
-  if (_rvc) {
-    rb_rvc_destroy(_rvc);
+  @synchronized(self) {
+    // 同一个音色已经装载成功就直接复用，避免接听时又编译一遍 230MB 模型
+    if (v.length > 0 && _rvcReady && _rvc && [_voice isEqualToString:v]) return;
+    // 先摘掉指针再销毁，音频线程/推理线程不会再摸到已释放的上下文
+    rb_rvc *old = _rvc;
     _rvc = NULL;
+    _rvcReady = NO;
+    if (old) rb_rvc_destroy(old);
+    _voice = [v copy];
+    if (!rb_rvc_platform_supported()) {
+      NSLog(@"[RbVoice] 系统低于 iOS 16，端侧变声不可用，回退 WSOLA");
+      return;
+    }
+    if (_voice.length == 0) return;
+    _rvc = rb_rvc_create([[self modelsDir] UTF8String], [_voice UTF8String]);
+    _rvcReady = (_rvc && rb_rvc_is_ready(_rvc)) ? YES : NO;
+    _rvcDropped = 0;
+    _rvcMsTotal = 0;
+    _rvcBlocks = 0;
+    NSLog(@"[RbVoice] 音色 %@ 装载结果=%d", _voice, (int)_rvcReady);
   }
-  _rvcReady = NO;
-  _voice = [v copy];
-  if (!rb_rvc_platform_supported()) {
-    NSLog(@"[RbVoice] 系统低于 iOS 16，端侧变声不可用，回退 WSOLA");
-    return;
-  }
-  if (_voice.length == 0) return;
-  _rvc = rb_rvc_create([[self modelsDir] UTF8String], [_voice UTF8String]);
-  _rvcReady = (_rvc && rb_rvc_is_ready(_rvc)) ? YES : NO;
-  NSLog(@"[RbVoice] 音色 %@ 装载结果=%d", _voice, (int)_rvcReady);
 }
 
 // ---------------- 引擎启停 ----------------
@@ -266,6 +274,17 @@
 
 - (void)enqueueFloats:(const float *)src count:(int)frames {
   @synchronized(self) {
+    // 积压上限 4 秒（48k）：端侧推理万一跟不上，丢最旧的，别把内存顶爆被系统杀掉
+    const int maxPend = 48000 * 4;
+    if (_pendN + frames > maxPend) {
+      int drop = _pendN + frames - maxPend;
+      if (drop > _pendN) drop = _pendN;
+      if (drop > 0) {
+        memmove(_pend, _pend + drop, (size_t)(_pendN - drop) * sizeof(float));
+        _pendN -= drop;
+        _rvcDropped += drop;
+      }
+    }
     if (_pendCap < _pendN + frames) {
       int n = (_pendN + frames) * 2;
       float *p = (float *)realloc(_pend, (size_t)n * sizeof(float));
@@ -301,7 +320,30 @@
     }
 
     float out[RB_WORK_CHUNK * 2];
-    int outN = rb_rvc_process(_rvc, in, n, out, RB_WORK_CHUNK * 2);
+    int outN = 0;
+    CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
+    // 与 switchVoice/stopEngine 的销毁互斥，避免音频线程用到已释放的 _rvc
+    @synchronized(self) {
+      if (_rvcReady && _rvc) {
+        @try {
+          outN = rb_rvc_process(_rvc, in, n, out, RB_WORK_CHUNK * 2);
+        } @catch (NSException *e) {
+          NSLog(@"[RbRvc] 处理异常: %@", e.reason);
+          outN = 0;
+        }
+      }
+    }
+    CFTimeInterval dt = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+    _rvcMsTotal += dt;
+    _rvcBlocks++;
+    if (_rvcBlocks % 40 == 0) {
+      // 每 40 块汇报：单块 ms / RTF（>1 说明跑不赢实时，会卡顿断续）
+      double rtf = (_rvcMsTotal / 40.0) / 120.0;
+      NSLog(@"[RbRvc] RTF=%.2f 单块=%.0fms 丢弃样本=%d 积压=%d",
+            rtf, _rvcMsTotal / 40.0, _rvcDropped, _pendN);
+      _rvcMsTotal = 0.0;
+      _rvcBlocks = 0;
+    }
     if (outN <= 0) continue;
 
     // 切成 20ms 帧回吐，Zego 自定义采集就是这个粒度
@@ -345,8 +387,12 @@
     _shifter = NULL;
   }
   if (_rvc) {
-    rb_rvc_destroy(_rvc);
-    _rvc = NULL;
+    @synchronized(self) {
+      rb_rvc *old = _rvc;
+      _rvc = NULL;
+      _rvcReady = NO;
+      if (old) rb_rvc_destroy(old);
+    }
   }
   _rvcReady = NO;
   if (_in16) {
