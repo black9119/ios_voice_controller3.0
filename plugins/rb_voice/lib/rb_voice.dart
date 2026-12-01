@@ -23,6 +23,17 @@ class RbVoice {
   bool _hooked = false;
   Future<bool>? _warming;
 
+  /// 打一行日志到原生侧，同时落盘到沙盒 Documents/rvc/voice.log。
+  /// 闪退后可事后拉文件查证，不依赖实时 syslog。
+  void logf(String msg) {
+    _channel.invokeMethod<void>('log', msg).catchError((Object _) => null);
+  }
+
+  /// 打内存占用（判断是否被系统 jetsam 杀掉）
+  void logFootprint(String tag) {
+    _channel.invokeMethod<void>('logFootprint', tag).catchError((Object _) => null);
+  }
+
   /// 预热：提前把音色模型编译+装载好。选音色时或进通话页时调用一次，
   /// 这样接听那一刻直接开采集出声，不需要现场编译 230MB 的模型。
   Future<bool> preload(String voice) {
@@ -52,6 +63,23 @@ class RbVoice {
     return null;
   }
 
+  /// 预热麦克风引擎（含系统 VPIO）。
+  ///
+  /// VPIO 初始化会走 AVFCapture 的全局设备锁，如果和 Zego 首次枚举设备同时发生
+  /// 就会死锁（接听瞬间闪退）。所以进通话页、选音色时先起好，接听只做轻量校正。
+  /// 返回采集采样率，0 表示没起来。
+  Future<int> prewarm() async {
+    await _hook();
+    try {
+      final dynamic rate = await _channel
+          .invokeMethod<dynamic>('prewarm')
+          .timeout(const Duration(seconds: 6));
+      if (rate is int) return rate;
+      if (rate is num) return rate.toInt();
+    } catch (_) {}
+    return 0;
+  }
+
   /// 开启变声（同时开始采集）。pitch 单位是半音：+8 ≈ 男声变女声。
   /// [voice] 为空走 WSOLA 变调（2.0 原逻辑）；传音色 id 则走端侧 RVC，
   /// 但只有 iOS 16+ 且该音色模型已放入 App 沙盒 rvc 目录时才生效。
@@ -61,13 +89,19 @@ class RbVoice {
     // 有预热任务就先等它完成，保证接听后第一帧就是变声后的声音
     final Future<bool>? warming = _warming;
     if (warming != null) {
-      await warming;
+      await warming.timeout(const Duration(seconds: 8), onTimeout: () => false);
       _warming = null;
     }
-    final dynamic rate = await _channel.invokeMethod<dynamic>(
-      'enable',
-      <String, dynamic>{'pitch': pitch, 'voice': voice},
-    );
+    dynamic rate;
+    try {
+      // 原生侧万一卡在设备锁上，3 秒就放弃，别把整条接听流程拖死
+      rate = await _channel.invokeMethod<dynamic>(
+        'enable',
+        <String, dynamic>{'pitch': pitch, 'voice': voice},
+      ).timeout(const Duration(seconds: 3));
+    } catch (_) {
+      return 0;
+    }
     if (rate is int) return rate;
     if (rate is num) return rate.toInt();
     return 0;

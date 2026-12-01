@@ -30,14 +30,14 @@ class VoicemailView extends StatelessWidget {
                 ),
               ),
               Positioned(
-                left: 18,
+                right: 18,
                 child: Text(
                   '应答语',
                   style: TextStyle(color: _blue, fontSize: 16),
                 ),
               ),
               Positioned(
-                right: 18,
+                left: 18,
                 child: Text(
                   '编辑',
                   style: TextStyle(color: _blue, fontSize: 16),

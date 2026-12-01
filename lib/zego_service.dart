@@ -27,6 +27,7 @@ class ZegoService {
   /// 2.0 原生变声是否已接管采集
   bool _customCapture = false;
   int _nativeSampleRate = 48000;
+  int _pcmCount = 0;
 
   /// 当前变声设置（只在推流时才会真正生效，所以要先记住，推流后补设）
   ZegoVoiceChangerPreset? _voicePreset;
@@ -232,8 +233,10 @@ class ZegoService {
       // 铃声用 audioplayers 播过，音频会话可能停在「播放」态，
       // 这里重新锁回听筒 + 通话模式，保证硬件回声消除生效
       await ZegoExpressEngine.instance.setAudioRouteToSpeaker(false);
+      RbVoice.instance.logf('Zego: 已设听筒路由');
       await ZegoExpressEngine.instance
           .setAudioDeviceMode(ZegoAudioDeviceMode.Communication);
+      RbVoice.instance.logf('Zego: 已设 Communication 模式');
       if (Globals.useNativeVoice) {
         // 2.0：自定义采集。enableCustomAudioIO 必须在 startPublishingStream 之前
         await _startNativeCapture();
@@ -241,12 +244,15 @@ class ZegoService {
         await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
         await ZegoExpressEngine.instance.muteMicrophone(false);
       }
+      RbVoice.instance.logf('Zego: 准备 startPublishingStream $streamId');
       await ZegoExpressEngine.instance.startPublishingStream(streamId);
       _publishing = true;
+      RbVoice.instance.logf('Zego: 推流已开始 $streamId');
       debugPrint('[Zego] 开始推流 $streamId');
       await _reapplyVoice();
     } catch (e) {
       _publishing = false;
+      RbVoice.instance.logf('Zego: 推流失败 $e');
       debugPrint('[Zego] 推流失败: $e');
     }
   }
@@ -322,22 +328,36 @@ class ZegoService {
   /// 起原生采集并把处理后的 PCM 喂回 Zego
   Future<void> _startNativeCapture() async {
     try {
+      RbVoice.instance.onPcm = _onNativePcm;
+      // 顺序很关键：先起我们自己的采集引擎（含系统 VPIO），再让 Zego 接管自定义采集。
+      // 反过来做时，VPIO 初始化会和 Zego 的设备枚举抢 AVFCapture 全局锁，
+      // 表现就是接听瞬间卡死/被系统杀掉（闪退）。
+      _nativeSampleRate = await RbVoice.instance.enable(
+        pitch: Globals.nativeVoicePitch,
+        voice: Globals.voiceModel,
+      );
+      if (_nativeSampleRate <= 0) {
+        // 自己的采集没起来，回退 Zego 自带麦克风，至少能通话
+        _customCapture = false;
+        debugPrint('[RbVoice] 采集没起来，回退 Zego 自带麦克风');
+        await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
+        await ZegoExpressEngine.instance.muteMicrophone(false);
+        return;
+      }
       await ZegoExpressEngine.instance.enableCustomAudioIO(
         true,
         ZegoCustomAudioConfig(ZegoAudioSourceType.Custom),
         channel: ZegoPublishChannel.Main,
       );
-      RbVoice.instance.onPcm = _onNativePcm;
-      // voice 非空 → 端侧 RVC（iOS 16+ 且模型就位），否则走 WSOLA 变调
-      _nativeSampleRate = await RbVoice.instance.enable(
-        pitch: Globals.nativeVoicePitch,
-        voice: Globals.voiceModel,
-      );
-      _customCapture = _nativeSampleRate > 0;
+      _customCapture = true;
       debugPrint('[RbVoice] 采集启动 rate=$_nativeSampleRate voice=${Globals.voiceModel}');
     } catch (e) {
       _customCapture = false;
       debugPrint('[RbVoice] 采集启动失败: $e');
+      try {
+        await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
+        await ZegoExpressEngine.instance.muteMicrophone(false);
+      } catch (_) {}
     }
   }
 
@@ -399,6 +419,11 @@ class ZegoService {
   /// 16bit 单声道 PCM → Zego 自定义采集通道
   void _onNativePcm(Uint8List data) {
     if (!_publishing || data.isEmpty) return;
+    _pcmCount++;
+    if (_pcmCount == 1 || _pcmCount % 500 == 0) {
+      RbVoice.instance.logf('Zego: 第 $_pcmCount 帧 PCM 长度=${data.length} rate=$_nativeSampleRate');
+      RbVoice.instance.logFootprint('PCM');
+    }
     try {
       ZegoExpressEngine.instance.sendCustomAudioCapturePCMData(
         data,
