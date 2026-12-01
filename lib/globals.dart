@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -43,6 +44,49 @@ class CallRecord {
   }
 }
 
+/// 一条变声预设。
+///
+/// 数值来自 Windows 端调音台「20 条预设」的素材定标（每个角色 5 个说话人、
+/// 每人均匀抽取、合计 60 秒，自相关 + YIN + HPS 三路估计），存的是
+/// **绝对目标基频**，不是相对半音：同样一条「少女 A」，男声和女声用起来
+/// 需要的半音数完全不同。
+class VoicePreset {
+  final String id;
+  final String name;
+  final String gender; // male / female / none
+  final double f0Hz; // 目标基频，0 表示不变声
+
+  const VoicePreset(this.id, this.name, this.gender, this.f0Hz);
+
+  bool get isOff => f0Hz <= 0;
+}
+
+const List<VoicePreset> kVoicePresets = <VoicePreset>[
+  VoicePreset('off', '原声（关闭变声）', 'none', 0),
+  // ---- 男声 10 条 ----
+  VoicePreset('m_old_1', '老年男声 A', 'male', 113.6),
+  VoicePreset('m_old_2', '老年男声 B', 'male', 104.4),
+  VoicePreset('m_mid_1', '中年男声 A', 'male', 142.1),
+  VoicePreset('m_mid_2', '中年男声 B', 'male', 130.5),
+  VoicePreset('m_young_1', '青年男声 A', 'male', 156.3),
+  VoicePreset('m_young_2', '青年男声 B', 'male', 143.5),
+  VoicePreset('m_boy_1', '少年男声 A', 'male', 181.8),
+  VoicePreset('m_boy_2', '少年男声 B', 'male', 167.0),
+  VoicePreset('m_extra_1', '低沉磁性', 'male', 119.9),
+  VoicePreset('m_extra_2', '硬朗播音', 'male', 144.4),
+  // ---- 女声 10 条 ----
+  VoicePreset('f_old_1', '老年女声 A', 'female', 175.5),
+  VoicePreset('f_old_2', '老年女声 B', 'female', 161.2),
+  VoicePreset('f_mid_1', '中年女声 A', 'female', 219.4),
+  VoicePreset('f_mid_2', '中年女声 B', 'female', 201.5),
+  VoicePreset('f_young_1', '青年女声 A', 'female', 241.3),
+  VoicePreset('f_young_2', '青年女声 B', 'female', 221.6),
+  VoicePreset('f_girl_1', '少女 A', 'female', 280.8),
+  VoicePreset('f_girl_2', '少女 B', 'female', 257.9),
+  VoicePreset('f_extra_1', '御姐', 'female', 201.9),
+  VoicePreset('f_extra_2', '甜妹', 'female', 254.5),
+];
+
 class Globals {
   // ======== Zego 配置 ========
   static const int zegoAppId = 491443522;
@@ -53,6 +97,72 @@ class Globals {
   // ======== 2.0 原生变声（自定义采集 + WSOLA） ========
   static bool useNativeVoice = false;
   static double nativeVoicePitch = 8.0; // 半音，+8 约等于男声变女声
+
+  // ======== 变声预设（20 条，与 Win 端调音台同一套数值） ========
+  /// 当前预设 id，'off' 表示不变声
+  static String presetId = 'off';
+
+  /// 我的基频（Hz）：预设存的是绝对目标音高，要按自己的嗓音换算成半音
+  static double myBaseHz = 125.0;
+
+  /// 预设微调（半音，±3）
+  static double presetOffset = 0.0;
+
+  /// 降噪：默认开，等级 0 轻 / 1 标准 / 2 强
+  static bool denoiseOn = true;
+  static int denoiseLevel = 1;
+
+  static const String _kPresetId = 'voice_preset_id';
+  static const String _kPresetOffset = 'voice_preset_offset';
+  static const String _kMyBase = 'voice_my_base';
+  static const String _kDenoiseOn = 'voice_denoise_on';
+  static const String _kDenoiseLevel = 'voice_denoise_level';
+
+  static VoicePreset get currentPreset {
+    for (final VoicePreset p in kVoicePresets) {
+      if (p.id == presetId) return p;
+    }
+    return kVoicePresets.first;
+  }
+
+  /// 目标音高 f0 在我的嗓音上对应几个半音（±12 是 WSOLA 的极限）
+  static double semiFor(VoicePreset p) {
+    if (p.f0Hz <= 0) return 0.0;
+    final double raw =
+        12.0 * (math.log(p.f0Hz / myBaseHz) / math.log(2.0)) + presetOffset;
+    return raw.clamp(-12.0, 12.0).toDouble();
+  }
+
+  static Future<void> savePreset(String id) async {
+    presetId = id;
+    nativeVoicePitch = semiFor(currentPreset);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kPresetId, id);
+  }
+
+  static Future<void> saveMyBase(double hz) async {
+    if (hz < 60) hz = 60;
+    if (hz > 400) hz = 400;
+    myBaseHz = hz;
+    nativeVoicePitch = semiFor(currentPreset);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_kMyBase, hz);
+  }
+
+  static Future<void> savePresetOffset(double semi) async {
+    presetOffset = semi.clamp(-3.0, 3.0).toDouble();
+    nativeVoicePitch = semiFor(currentPreset);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_kPresetOffset, presetOffset);
+  }
+
+  static Future<void> saveDenoise(bool on, int level) async {
+    denoiseOn = on;
+    denoiseLevel = level;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kDenoiseOn, on);
+    await prefs.setInt(_kDenoiseLevel, level);
+  }
 
   // ======== 端侧 RVC 音色（仅在 iOS 16+ 且模型就位时生效） ========
   /// 可选音色：id 对应 App 沙盒 Documents/rvc/<id>.mlmodelc
@@ -94,9 +204,19 @@ class Globals {
     currentPort = prefs.getString(_kPort) ?? '副号';
     if (!ports.contains(currentPort)) currentPort = '副号';
     voiceModel = prefs.getString(_kVoiceModel) ?? '';
-    // 2.0：只要上次选过 AI 音色，冷启动也直接走「自定义采集 + 端侧变声」。
-    // 否则会退化成 Zego 系统麦克风直采，听到的完全是原声。
-    useNativeVoice = voiceModel.isNotEmpty;
+    // 变声预设 / 我的基频 / 微调 / 降噪
+    presetId = prefs.getString(_kPresetId) ?? 'off';
+    final double? base = prefs.getDouble(_kMyBase);
+    myBaseHz = (base != null && base >= 60 && base <= 400) ? base : 125.0;
+    presetOffset =
+        (prefs.getDouble(_kPresetOffset) ?? 0.0).clamp(-3.0, 3.0).toDouble();
+    denoiseOn = prefs.getBool(_kDenoiseOn) ?? true;
+    final int lv = prefs.getInt(_kDenoiseLevel) ?? 1;
+    denoiseLevel = lv < 0 ? 0 : (lv > 2 ? 2 : lv);
+    nativeVoicePitch = semiFor(currentPreset);
+    // 2.0：只要上次选过 AI 音色或变声预设，冷启动也直接走
+    // 「自定义采集 + 端侧变声」；否则会退化成 Zego 系统麦克风直采，听到的是原声。
+    useNativeVoice = voiceModel.isNotEmpty || presetId != 'off';
   }
 
   static Future<void> saveVoiceModel(String id) async {
