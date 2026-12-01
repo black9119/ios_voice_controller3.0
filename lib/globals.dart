@@ -94,6 +94,9 @@ class Globals {
     currentPort = prefs.getString(_kPort) ?? '副号';
     if (!ports.contains(currentPort)) currentPort = '副号';
     voiceModel = prefs.getString(_kVoiceModel) ?? '';
+    // 2.0：只要上次选过 AI 音色，冷启动也直接走「自定义采集 + 端侧变声」。
+    // 否则会退化成 Zego 系统麦克风直采，听到的完全是原声。
+    useNativeVoice = voiceModel.isNotEmpty;
   }
 
   static Future<void> saveVoiceModel(String id) async {

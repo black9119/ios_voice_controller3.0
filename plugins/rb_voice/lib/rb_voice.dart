@@ -21,6 +21,18 @@ class RbVoice {
   void Function(Uint8List data)? onPcm;
 
   bool _hooked = false;
+  Future<bool>? _warming;
+
+  /// 预热：提前把音色模型编译+装载好。选音色时或进通话页时调用一次，
+  /// 这样接听那一刻直接开采集出声，不需要现场编译 230MB 的模型。
+  Future<bool> preload(String voice) {
+    if (voice.isEmpty) return Future<bool>.value(false);
+    final Future<bool> f = _channel
+        .invokeMethod<int>('preload', <String, dynamic>{'voice': voice})
+        .then<bool>((int? v) => v == 1, onError: (Object _) => false);
+    _warming = f;
+    return f;
+  }
 
   Future<void> _hook() async {
     if (_hooked) return;
@@ -46,6 +58,12 @@ class RbVoice {
   /// 返回设备实际采集采样率（0 = 启动失败），Dart 侧据此选 Zego 帧参数。
   Future<int> enable({double pitch = 8.0, String voice = ''}) async {
     await _hook();
+    // 有预热任务就先等它完成，保证接听后第一帧就是变声后的声音
+    final Future<bool>? warming = _warming;
+    if (warming != null) {
+      await warming;
+      _warming = null;
+    }
     final dynamic rate = await _channel.invokeMethod<dynamic>(
       'enable',
       <String, dynamic>{'pitch': pitch, 'voice': voice},
@@ -73,6 +91,16 @@ class RbVoice {
   Future<bool> rvcAvailable() async {
     try {
       final int? ok = await _channel.invokeMethod<int>('rvcAvailable');
+      return ok == 1;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 当前音色的端侧模型是否已装载成功。true 才说明真的在跑 RVC。
+  Future<bool> voiceReady() async {
+    try {
+      final int? ok = await _channel.invokeMethod<int>('voiceReady');
       return ok == 1;
     } catch (_) {
       return false;

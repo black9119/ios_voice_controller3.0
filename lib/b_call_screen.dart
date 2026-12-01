@@ -3,6 +3,7 @@ import 'dart:ui' show FontFeature;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:rb_voice/rb_voice.dart';
 import 'package:zego_express_engine/zego_express_engine.dart';
 
 import 'app_fonts.dart';
@@ -92,6 +93,10 @@ class _BCallScreenState extends State<BCallScreen> {
       if (saved[i] != 1.0) _pitches[i] = saved[i];
     }
     _selectedEffect = await Globals.loadSelectedEffect();
+    // 上次选过的音色进页面就预热，接听那一刻直接是变声后的声音
+    if (Globals.voiceModel.isNotEmpty) {
+      RbVoice.instance.preload(Globals.voiceModel);
+    }
     if (!mounted) return;
     setState(() {});
   }
@@ -444,21 +449,25 @@ class _BCallScreenState extends State<BCallScreen> {
               ),
               const SizedBox(height: 6),
               const Text(
-                'AI 音色仅 iOS 16+ 生效（需先导入模型）',
+                '选音色 = 自动开启原生采集（iOS 16+ 且模型在 Documents/rvc）',
                 style: TextStyle(color: Color(0x66FFFFFF), fontSize: 10),
               ),
               const SizedBox(height: 6),
               Row(
                 children: <Widget>[
                   _chipBox(
-                    '男变女·原生(实验)',
+                    Globals.useNativeVoice ? '原生采集·已开' : '原生采集·关闭',
                     Globals.useNativeVoice,
                     _toggleNativeVoice,
                   ),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      Globals.useNativeVoice ? '下次接听生效 · 升 8 半音' : '原生 DSP，需重新接听',
+                      Globals.useNativeVoice
+                          ? (Globals.voiceModel.isEmpty
+                              ? '接听即变调（WSOLA）'
+                              : '接听即 ${Globals.voiceLabel(Globals.voiceModel)}')
+                          : '系统直采，听到的是原声',
                       style: const TextStyle(
                         color: Color(0x99FFFFFF),
                         fontSize: 11,
@@ -485,8 +494,13 @@ class _BCallScreenState extends State<BCallScreen> {
   Future<void> _selectRvcVoice(String id) async {
     setState(() {
       Globals.voiceModel = id;
+      // 选音色必须同时开自定义采集，否则 Zego 用系统麦克风直采，
+      // 变声链路根本没接上，听到的还是原声（v2 之前的坑）
+      if (id.isNotEmpty) Globals.useNativeVoice = true;
     });
     await Globals.saveVoiceModel(id);
+    // 选完立刻预热模型，别等到接听才编译
+    if (id.isNotEmpty) RbVoice.instance.preload(id);
     if (!mounted) return;
     bool ok = false;
     if (_zego.isPublishing) {
@@ -497,11 +511,11 @@ class _BCallScreenState extends State<BCallScreen> {
     if (id.isEmpty) {
       msg = '已切回原声（WSOLA 变调）';
     } else if (!_zego.isPublishing) {
-      msg = '已选择 ${Globals.voiceLabel(id)}，接听后生效';
+      msg = '已选择 ${Globals.voiceLabel(id)}，重新接听后生效';
     } else if (ok) {
-      msg = '${Globals.voiceLabel(id)} 已切换';
+      msg = '${Globals.voiceLabel(id)} 模型已装载，实时生效';
     } else {
-      msg = '${Globals.voiceLabel(id)} 未生效：需 iOS 16+ 且模型已导入';
+      msg = '${Globals.voiceLabel(id)} 未装载：需 iOS 16+ 且模型放进 Documents/rvc';
     }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),

@@ -76,6 +76,22 @@
     result(@(_rvcReady ? 1 : 0));
   } else if ([call.method isEqualToString:@"rvcAvailable"]) {
     result(@(rb_rvc_platform_supported() ? 1 : 0));
+  } else if ([call.method isEqualToString:@"voiceReady"]) {
+    // 当前音色的端侧模型是否已装载成功（1=真的在跑 RVC，0=回退 WSOLA/原声）
+    result(@(_rvcReady ? 1 : 0));
+  } else if ([call.method isEqualToString:@"preload"]) {
+    // 进页面/选音色时就把模型编译好，接听那一刻直接开采集出声，不再现编译
+    NSString *voice = @"";
+    if ([call.arguments isKindOfClass:[NSDictionary class]]) {
+      voice = ((NSDictionary *)call.arguments)[@"voice"];
+    }
+    if (![voice isKindOfClass:[NSString class]]) voice = @"";
+    dispatch_async(_rvcQueue, ^{
+      [self switchVoice:voice];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        result(@(self->_rvcReady ? 1 : 0));
+      });
+    });
   } else if ([call.method isEqualToString:@"stop"]) {
     [self stopEngine];
     result(nil);
@@ -100,12 +116,15 @@
 }
 
 - (void)switchVoice:(NSString *)voice {
+  NSString *v = voice ?: @"";
+  // 同一个音色已经装载成功就直接复用，避免接听时又编译一遍 230MB 模型
+  if (v.length > 0 && _rvcReady && _rvc && [_voice isEqualToString:v]) return;
   if (_rvc) {
     rb_rvc_destroy(_rvc);
     _rvc = NULL;
   }
   _rvcReady = NO;
-  _voice = [voice copy] ?: @"";
+  _voice = [v copy];
   if (!rb_rvc_platform_supported()) {
     NSLog(@"[RbVoice] 系统低于 iOS 16，端侧变声不可用，回退 WSOLA");
     return;
