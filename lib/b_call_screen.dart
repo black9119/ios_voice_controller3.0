@@ -31,41 +31,6 @@ class _BCallScreenState extends State<BCallScreen> {
   static const Color _red = Color(0xFFFF3B30);
 
   final ZegoService _zego = ZegoService();
-  final List<String> _voiceNames = <String>[
-    '原声',
-    '老年男人',
-    '老年女人',
-    '中年男',
-    '中年女',
-    '小孩男',
-    '小孩女',
-  ];
-  final List<String> _effectNames = <String>['效果1', '效果2', '效果3', '效果4'];
-
-  /// 只用真正会改音色的预设（男女变童声）
-  ///
-  /// 官方文档里 Ethereal(空灵) 属于"音色变换"且会顺带改写混响/回声参数，
-  /// FemaleFresh(清新女声) / MaleMagnetic(磁性男声) 属于"房间美声"，
-  /// 这三类基本不改音高，听感就是"有回音但没变声"，所以人设一律走音调参数。
-  final Map<String, ZegoVoiceChangerPreset> _voiceMap =
-      <String, ZegoVoiceChangerPreset>{
-    '原声': ZegoVoiceChangerPreset.None,
-    '中年女': ZegoVoiceChangerPreset.MenToWomen,
-    '老年女人': ZegoVoiceChangerPreset.Falsetto,
-    '小孩男': ZegoVoiceChangerPreset.MenToChild,
-    '小孩女': ZegoVoiceChangerPreset.WomenToChild,
-  };
-
-  /// 人设音调：-12 ~ 12，负值压低沉、正值抬尖，0 为原声
-  /// 男女要能听出来，靠的是正负号拉开：男性全部负值、女性全部正值
-  final Map<String, double> _voicePitchMap = <String, double>{
-    '老年男人': -3.0,
-    '中年男': -1.0,
-  };
-
-  /// 效果1~4 的默认音调（-12 ~ 12，0 为原声）
-  static const List<double> _defaultPitches = <double>[-6.0, -3.0, 3.0, 6.0];
-
 
   // idle 等待来电 / ringing 来电中 / in_call 通话中
   String _status = 'idle';
@@ -73,10 +38,6 @@ class _BCallScreenState extends State<BCallScreen> {
   String _recordId = '';
   int _seconds = 0;
   Timer? _timer;
-
-  int _selectedVoice = 0;
-  int _selectedEffect = 0;
-  List<double> _pitches = List<double>.from(_defaultPitches);
 
   @override
   void initState() {
@@ -87,16 +48,15 @@ class _BCallScreenState extends State<BCallScreen> {
   Future<void> _init() async {
     _zego.onSignalReceived = _onSignal;
     await _zego.loginRoom('B_User');
-    final List<double> saved = await Globals.loadEffects();
-    for (int i = 0; i < _pitches.length && i < saved.length; i++) {
-      // 1.0 是旧版本写下的"无变化"默认值，换成有明显效果的默认音调
-      if (saved[i] != 1.0) _pitches[i] = saved[i];
-    }
-    _selectedEffect = await Globals.loadSelectedEffect();
-    // 上次选过的音色进页面就预热，接听那一刻直接是变声后的声音
+    // 上次选过音色进页面就预热，接听那一刻直接是变声后的声音
     if (Globals.voiceModel.isNotEmpty) {
       RbVoice.instance.preload(Globals.voiceModel);
     }
+    // 降噪参数下发到原生侧（通话开始时还会再下发一次）
+    await RbVoice.instance.setDenoise(
+      on: Globals.denoiseOn,
+      level: Globals.denoiseLevel,
+    );
     if (!mounted) return;
     setState(() {});
   }
@@ -188,94 +148,290 @@ class _BCallScreenState extends State<BCallScreen> {
     );
   }
 
-  Future<void> _selectVoice(int index) async {
-    setState(() => _selectedVoice = index);
-    final String name = _voiceNames[index];
-    final ZegoVoiceChangerPreset? preset = _voiceMap[name];
-    if (preset != null) {
-      // 未接通时只是记住，接听推流后会自动补设
-      await _zego.applyVoicePreset(preset);
-      return;
-    }
-    final double? pitch = _voicePitchMap[name];
-    if (pitch != null) {
-      await _zego.applyVoicePitch(pitch);
-    }
+  // ---------------- 变声预设（下拉选择） ----------------
+
+  String get _denoiseText {
+    if (!Globals.denoiseOn) return '关';
+    if (Globals.denoiseLevel <= 0) return '轻';
+    if (Globals.denoiseLevel >= 2) return '强';
+    return '标准';
   }
 
-  Future<void> _selectEffect(int index) async {
-    setState(() => _selectedEffect = index);
-    await Globals.saveSelectedEffect(index);
-    await _zego.applyVoicePitch(_pitches[index]);
+  void _snack(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(text), duration: const Duration(seconds: 2)),
+    );
   }
 
-  Future<void> _openFineTune() async {
-    double value = _pitches[_selectedEffect];
-    final double? result = await showDialog<double>(
+  Future<void> _applyPreset(VoicePreset p) async {
+    setState(() {
+      Globals.presetId = p.id;
+      if (!p.isOff) Globals.useNativeVoice = true;
+    });
+    await Globals.savePreset(p.id);
+    final double semi = Globals.semiFor(p);
+    await _zego.setNativeVoicePitch(semi); // 未接通时只是记住，接听推流后再补
+    if (!mounted) return;
+    setState(() {});
+    _snack(p.isOff
+        ? '已切回原声'
+        : '${p.name} · ${semi >= 0 ? '+' : ''}${semi.toStringAsFixed(1)} 半音'
+            '${_zego.isPublishing ? '' : '（接听后生效）'}');
+  }
+
+  Future<void> _openPresetPicker() async {
+    final VoicePreset? picked = await showCupertinoModalPopup<VoicePreset>(
       context: context,
-      builder: (BuildContext context) {
-        return StatefulBuilder(
-          builder: (BuildContext context, StateSetter setLocal) {
-            return AlertDialog(
-              backgroundColor: _panel,
-              title: Text(
-                '微调 ${_effectNames[_selectedEffect]}',
-                style: const TextStyle(color: Colors.white, fontSize: 16),
+      builder: (BuildContext c) => _sheet(
+        title: '变声预设',
+        child: ListView(
+          padding: EdgeInsets.zero,
+          children: <Widget>[
+            _sheetHeader('原声'),
+            _presetTile(kVoicePresets[0]),
+            _sheetHeader('男声'),
+            ...kVoicePresets
+                .where((VoicePreset p) => p.gender == 'male')
+                .map(_presetTile),
+            _sheetHeader('女声'),
+            ...kVoicePresets
+                .where((VoicePreset p) => p.gender == 'female')
+                .map(_presetTile),
+            const SizedBox(height: 12),
+          ],
+        ),
+      ),
+    );
+    if (picked == null) return;
+    await _applyPreset(picked);
+  }
+
+  Future<void> _openVoicePicker() async {
+    final String? picked = await showCupertinoModalPopup<String>(
+      context: context,
+      builder: (BuildContext c) => _sheet(
+        title: '端侧 AI 音色',
+        child: ListView(
+          padding: EdgeInsets.zero,
+          children: <Widget>[
+            _voiceTile('', '原声（走 WSOLA 变调）'),
+            ...Globals.voiceModels
+                .map((List<String> m) => _voiceTile(m[0], m[1])),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(18, 14, 18, 0),
+              child: Text(
+                '需 iOS 16+ 且模型已放进 Documents/rvc，否则自动回退 WSOLA',
+                style: TextStyle(color: Color(0x66FFFFFF), fontSize: 11),
               ),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
+            ),
+            const SizedBox(height: 12),
+          ],
+        ),
+      ),
+    );
+    if (picked == null) return;
+    await _selectRvcVoice(picked);
+  }
+
+  Widget _sheet({required String title, required Widget child}) {
+    return Container(
+      height: 560,
+      decoration: const BoxDecoration(
+        color: Color(0xF21C1C1E),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Column(
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 14, 18, 10),
+              child: Row(
                 children: <Widget>[
                   Text(
-                    value.toStringAsFixed(2),
-                    style: const TextStyle(color: Colors.white, fontSize: 22),
+                    title,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 17,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-                  Slider(
-                    value: value,
-                    min: -12.0,
-                    max: 12.0,
-                    divisions: 48,
-                    activeColor: const Color(0xFF0A84FF),
-                    onChanged: (double v) {
-                      setLocal(() => value = v);
-                    },
-                  ),
-                  const Text(
-                    '音调越低越低沉，越高越尖细',
-                    style: TextStyle(color: _grey, fontSize: 12),
+                  const Spacer(),
+                  Pressable(
+                    onTap: () => Navigator.of(context).pop(),
+                    child: const Text(
+                      '完成',
+                      style: TextStyle(color: Color(0xFF0A84FF), fontSize: 15),
+                    ),
                   ),
                 ],
               ),
-              actions: <Widget>[
-                TextButton(
-                  onPressed: () => Navigator.of(context).pop(),
-                  child: const Text('取消',
-                      style: TextStyle(color: _grey, fontSize: 14)),
+            ),
+            const Divider(color: Color(0x33FFFFFF), height: 1),
+            Expanded(child: child),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _sheetHeader(String text) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(18, 14, 18, 6),
+      child: Text(
+        text,
+        style: const TextStyle(color: Color(0x8AFFFFFF), fontSize: 12),
+      ),
+    );
+  }
+
+  Widget _presetTile(VoicePreset p) {
+    final bool sel = Globals.presetId == p.id;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => Navigator.of(context).pop(p),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
+        color: sel ? const Color(0x1F0A84FF) : Colors.transparent,
+        child: Row(
+          children: <Widget>[
+            Text(
+              p.name,
+              style: const TextStyle(color: Colors.white, fontSize: 15),
+            ),
+            const Spacer(),
+            if (!p.isOff)
+              Text(
+                '${p.f0Hz.toStringAsFixed(0)}Hz',
+                style: const TextStyle(color: Color(0x66FFFFFF), fontSize: 12),
+              ),
+            if (sel)
+              const Padding(
+                padding: EdgeInsets.only(left: 8),
+                child: Icon(CupertinoIcons.checkmark,
+                    color: Color(0xFF0A84FF), size: 16),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _voiceTile(String id, String label) {
+    final bool sel = Globals.voiceModel == id;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => Navigator.of(context).pop(id),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
+        color: sel ? const Color(0x1F0A84FF) : Colors.transparent,
+        child: Row(
+          children: <Widget>[
+            Text(
+              label,
+              style: const TextStyle(color: Colors.white, fontSize: 15),
+            ),
+            const Spacer(),
+            if (sel)
+              const Icon(CupertinoIcons.checkmark,
+                  color: Color(0xFF0A84FF), size: 16),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _toggleDenoise() async {
+    bool on;
+    int level;
+    if (!Globals.denoiseOn) {
+      on = true;
+      level = 1;
+    } else if (Globals.denoiseLevel < 2) {
+      on = true;
+      level = Globals.denoiseLevel + 1;
+    } else {
+      on = false;
+      level = 2;
+    }
+    setState(() {
+      Globals.denoiseOn = on;
+      Globals.denoiseLevel = level;
+    });
+    await Globals.saveDenoise(on, level);
+    await RbVoice.instance.setDenoise(on: on, level: level);
+    _snack(on ? '降噪已开（$_denoiseText）' : '降噪已关闭');
+  }
+
+  Future<void> _openFineTune() async {
+    double value = Globals.presetOffset;
+    final double? result = await showCupertinoModalPopup<double>(
+      context: context,
+      builder: (BuildContext c) => Container(
+        height: 220,
+        decoration: const BoxDecoration(
+          color: Color(0xF21C1C1E),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
+        ),
+        child: StatefulBuilder(
+          builder: (BuildContext ctx, StateSetter setLocal) {
+            return Column(
+              children: <Widget>[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 14, 18, 0),
+                  child: Row(
+                    children: <Widget>[
+                      Text(
+                        '微调 ${Globals.currentPreset.name}',
+                        style: const TextStyle(color: Colors.white, fontSize: 16),
+                      ),
+                      const Spacer(),
+                      Pressable(
+                        onTap: () => Navigator.of(ctx).pop(value),
+                        child: const Text('完成',
+                            style:
+                                TextStyle(color: Color(0xFF0A84FF), fontSize: 15)),
+                      ),
+                    ],
+                  ),
                 ),
-                TextButton(
-                  onPressed: () => Navigator.of(context).pop(value),
-                  child: const Text('确定',
-                      style: TextStyle(color: Color(0xFF0A84FF), fontSize: 14)),
+                const SizedBox(height: 4),
+                Text(
+                  '${value >= 0 ? '+' : ''}${value.toStringAsFixed(1)} 半音',
+                  style: const TextStyle(color: Colors.white, fontSize: 20),
+                ),
+                Slider(
+                  value: value,
+                  min: -3.0,
+                  max: 3.0,
+                  divisions: 12,
+                  activeColor: const Color(0xFF0A84FF),
+                  onChanged: (double v) => setLocal(() => value = v),
+                ),
+                const Text(
+                  '在当前预设上整体压低沉或抬尖一点，范围 ±3 半音',
+                  style: TextStyle(color: _grey, fontSize: 12),
                 ),
               ],
             );
           },
-        );
-      },
+        ),
+      ),
     );
     if (result == null) return;
-    _pitches[_selectedEffect] = result;
-    await Globals.saveEffect(_selectedEffect, result);
-    await _zego.applyVoicePitch(result);
+    await Globals.savePresetOffset(result);
+    await _zego.setNativeVoicePitch(Globals.nativeVoicePitch);
     if (!mounted) return;
     setState(() {});
   }
 
   Future<void> _saveAll() async {
-    await Globals.saveEffects(_pitches);
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('微调已保存，长期生效')),
-    );
+    await Globals.savePreset(Globals.presetId);
+    await Globals.savePresetOffset(Globals.presetOffset);
+    await Globals.saveDenoise(Globals.denoiseOn, Globals.denoiseLevel);
+    _snack('已保存：${Globals.currentPreset.name} · 降噪$_denoiseText');
   }
 
   @override
@@ -389,6 +545,8 @@ class _BCallScreenState extends State<BCallScreen> {
   }
 
   Widget _buildPanel() {
+    final VoicePreset cur = Globals.currentPreset;
+    final double semi = Globals.semiFor(cur);
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
       child: GlassPanel(
@@ -396,63 +554,35 @@ class _BCallScreenState extends State<BCallScreen> {
         blur: 28,
         radius: const BorderRadius.all(Radius.circular(14)),
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(14, 14, 14, 12),
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
               const Text(
                 '变声与指令面板',
+                textAlign: TextAlign.center,
                 style: TextStyle(color: Colors.white, fontSize: 15),
               ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: List<Widget>.generate(_voiceNames.length, (int i) {
-                  return _chipBox(
-                    _voiceNames[i],
-                    _selectedVoice == i,
-                    () => _selectVoice(i),
-                  );
-                }),
+              const SizedBox(height: 10),
+              _pickerRow(label: '变声预设', value: cur.name, onTap: _openPresetPicker),
+              const SizedBox(height: 5),
+              Text(
+                cur.isOff
+                    ? '不变声，系统直采原声'
+                    : '目标 ${cur.f0Hz.toStringAsFixed(0)}Hz · 我的 ${Globals.myBaseHz.toStringAsFixed(0)}Hz → ${semi >= 0 ? '+' : ''}${semi.toStringAsFixed(1)} 半音',
+                style: const TextStyle(color: Color(0x99FFFFFF), fontSize: 11),
               ),
-              const Divider(color: Color(0x33FFFFFF), height: 22),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: List<Widget>.generate(_effectNames.length, (int i) {
-                  return _chipBox(
-                    _effectNames[i],
-                    _selectedEffect == i,
-                    () => _selectEffect(i),
-                  );
-                }),
+              const SizedBox(height: 8),
+              const Divider(color: Color(0x33FFFFFF), height: 1),
+              const SizedBox(height: 8),
+              _pickerRow(
+                label: 'AI 音色',
+                value: Globals.voiceModel.isEmpty
+                    ? '原声（WSOLA）'
+                    : Globals.voiceLabel(Globals.voiceModel),
+                onTap: _openVoicePicker,
               ),
               const SizedBox(height: 10),
-              const Divider(color: Color(0x33FFFFFF), height: 22),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: <Widget>[
-                  _chipBox(
-                    '原声',
-                    Globals.voiceModel.isEmpty,
-                    () => _selectRvcVoice(''),
-                  ),
-                  ...Globals.voiceModels.map(
-                    (List<String> m) => _chipBox(
-                      m[1],
-                      Globals.voiceModel == m[0],
-                      () => _selectRvcVoice(m[0]),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              const Text(
-                '选音色 = 自动开启原生采集（iOS 16+ 且模型在 Documents/rvc）',
-                style: TextStyle(color: Color(0x66FFFFFF), fontSize: 10),
-              ),
-              const SizedBox(height: 6),
               Row(
                 children: <Widget>[
                   _chipBox(
@@ -460,22 +590,20 @@ class _BCallScreenState extends State<BCallScreen> {
                     Globals.useNativeVoice,
                     _toggleNativeVoice,
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      Globals.useNativeVoice
-                          ? (Globals.voiceModel.isEmpty
-                              ? '接听即变调（WSOLA）'
-                              : '接听即 ${Globals.voiceLabel(Globals.voiceModel)}')
-                          : '系统直采，听到的是原声',
-                      style: const TextStyle(
-                        color: Color(0x99FFFFFF),
-                        fontSize: 11,
-                      ),
-                    ),
-                  ),
+                  const SizedBox(width: 8),
+                  _chipBox('降噪·$_denoiseText', Globals.denoiseOn, _toggleDenoise),
                 ],
-              ),              const SizedBox(height: 12),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                Globals.useNativeVoice
+                    ? (Globals.voiceModel.isEmpty
+                        ? '接听即变声（WSOLA + 降噪）'
+                        : '接听即 ${Globals.voiceLabel(Globals.voiceModel)}')
+                    : '未开原生采集，接听听到的是原声',
+                style: const TextStyle(color: Color(0x99FFFFFF), fontSize: 11),
+              ),
+              const SizedBox(height: 10),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 children: <Widget>[
@@ -485,6 +613,45 @@ class _BCallScreenState extends State<BCallScreen> {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _pickerRow({
+    required String label,
+    required String value,
+    required VoidCallback onTap,
+  }) {
+    return Pressable(
+      onTap: onTap,
+      pressedScale: 0.97,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: _chip,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          children: <Widget>[
+            Text(
+              label,
+              style: const TextStyle(color: Color(0x99FFFFFF), fontSize: 13),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                value,
+                textAlign: TextAlign.right,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white, fontSize: 14),
+              ),
+            ),
+            const SizedBox(width: 2),
+            const Icon(CupertinoIcons.chevron_down,
+                color: Color(0xFF0A84FF), size: 14),
+          ],
         ),
       ),
     );
