@@ -116,6 +116,17 @@ class RbVoice {
     );
   }
 
+  /// 降噪开关 / 等级（level 0 轻、1 标准、2 强）。通话中也能改。
+  Future<void> setDenoise({bool on = true, int level = 1}) async {
+    await _hook();
+    try {
+      await _channel.invokeMethod<void>('setDenoise', <String, dynamic>{
+        'on': on ? 1 : 0,
+        'level': level,
+      });
+    } catch (_) {}
+  }
+
   Future<void> stop() async {
     try {
       await _channel.invokeMethod<void>('stop');
