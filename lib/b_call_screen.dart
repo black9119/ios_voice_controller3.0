@@ -203,14 +203,10 @@ class _BCallScreenState extends State<BCallScreen> {
           padding: EdgeInsets.zero,
           children: <Widget>[
             _sheetHeader('原声'),
-            _presetTile(kVoicePresets[0]),
-            _sheetHeader('男声'),
-            ...kVoicePresets
-                .where((VoicePreset p) => p.gender == 'male')
-                .map(_presetTile),
-            _sheetHeader('女声'),
-            ...kVoicePresets
-                .where((VoicePreset p) => p.gender == 'female')
+            _presetTile(kVoicePresetOrder.first),
+            _sheetHeader('20 个音色（已打乱顺序）'),
+            ...kVoicePresetOrder
+                .where((VoicePreset p) => !p.isOff)
                 .map(_presetTile),
             const SizedBox(height: 12),
           ],
@@ -219,33 +215,6 @@ class _BCallScreenState extends State<BCallScreen> {
     );
     if (picked == null) return;
     await _applyPreset(picked);
-  }
-
-  Future<void> _openVoicePicker() async {
-    final String? picked = await showCupertinoModalPopup<String>(
-      context: context,
-      builder: (BuildContext c) => _sheet(
-        title: '端侧 AI 音色',
-        child: ListView(
-          padding: EdgeInsets.zero,
-          children: <Widget>[
-            _voiceTile('', '原声（走 WSOLA 变调）'),
-            ...Globals.voiceModels
-                .map((List<String> m) => _voiceTile(m[0], m[1])),
-            const Padding(
-              padding: EdgeInsets.fromLTRB(18, 14, 18, 0),
-              child: Text(
-                '需 iOS 16+ 且模型已放进 Documents/rvc，否则自动回退 WSOLA',
-                style: TextStyle(color: Color(0x66FFFFFF), fontSize: 11),
-              ),
-            ),
-            const SizedBox(height: 12),
-          ],
-        ),
-      ),
-    );
-    if (picked == null) return;
-    await _selectRvcVoice(picked);
   }
 
   Widget _sheet({required String title, required Widget child}) {
@@ -327,30 +296,6 @@ class _BCallScreenState extends State<BCallScreen> {
                 child: Icon(CupertinoIcons.checkmark,
                     color: Color(0xFF0A84FF), size: 16),
               ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _voiceTile(String id, String label) {
-    final bool sel = Globals.voiceModel == id;
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: () => Navigator.of(context).pop(id),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
-        color: sel ? const Color(0x1F0A84FF) : Colors.transparent,
-        child: Row(
-          children: <Widget>[
-            Text(
-              label,
-              style: const TextStyle(color: Colors.white, fontSize: 15),
-            ),
-            const Spacer(),
-            if (sel)
-              const Icon(CupertinoIcons.checkmark,
-                  color: Color(0xFF0A84FF), size: 16),
           ],
         ),
       ),
@@ -579,43 +524,19 @@ class _BCallScreenState extends State<BCallScreen> {
               ),
               const SizedBox(height: 10),
               _pickerRow(label: '变声预设', value: cur.name, onTap: _openPresetPicker),
-              const SizedBox(height: 5),
+              const SizedBox(height: 6),
               Text(
                 cur.isOff
                     ? '不变声，系统直采原声'
                     : '目标 ${cur.f0Hz.toStringAsFixed(0)}Hz · 我的 ${Globals.myBaseHz.toStringAsFixed(0)}Hz → ${semi >= 0 ? '+' : ''}${semi.toStringAsFixed(1)} 半音',
                 style: const TextStyle(color: Color(0x99FFFFFF), fontSize: 11),
               ),
-              const SizedBox(height: 8),
-              const Divider(color: Color(0x33FFFFFF), height: 1),
-              const SizedBox(height: 8),
-              _pickerRow(
-                label: 'AI 音色',
-                value: Globals.voiceModel.isEmpty
-                    ? '原声（WSOLA）'
-                    : Globals.voiceLabel(Globals.voiceModel),
-                onTap: _openVoicePicker,
-              ),
               const SizedBox(height: 10),
               Row(
+                mainAxisAlignment: MainAxisAlignment.center,
                 children: <Widget>[
-                  _chipBox(
-                    Globals.useNativeVoice ? '原生采集·已开' : '原生采集·关闭',
-                    Globals.useNativeVoice,
-                    _toggleNativeVoice,
-                  ),
-                  const SizedBox(width: 8),
                   _chipBox('降噪·$_denoiseText', Globals.denoiseOn, _toggleDenoise),
                 ],
-              ),
-              const SizedBox(height: 6),
-              Text(
-                Globals.useNativeVoice
-                    ? (Globals.voiceModel.isEmpty
-                        ? '接听即变声（WSOLA + 降噪）'
-                        : '接听即 ${Globals.voiceLabel(Globals.voiceModel)}')
-                    : '未开原生采集，接听听到的是原声',
-                style: const TextStyle(color: Color(0x99FFFFFF), fontSize: 11),
               ),
               const SizedBox(height: 10),
               Row(
@@ -632,6 +553,7 @@ class _BCallScreenState extends State<BCallScreen> {
     );
   }
 
+  /// 胶囊款下拉：整行 999 圆角，右侧 chevron
   Widget _pickerRow({
     required String label,
     required String value,
@@ -641,10 +563,11 @@ class _BCallScreenState extends State<BCallScreen> {
       onTap: onTap,
       pressedScale: 0.97,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
         decoration: BoxDecoration(
           color: _chip,
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: const Color(0x1FFFFFFF), width: 1),
         ),
         child: Row(
           children: <Widget>[
@@ -662,7 +585,7 @@ class _BCallScreenState extends State<BCallScreen> {
                 style: const TextStyle(color: Colors.white, fontSize: 14),
               ),
             ),
-            const SizedBox(width: 2),
+            const SizedBox(width: 4),
             const Icon(CupertinoIcons.chevron_down,
                 color: Color(0xFF0A84FF), size: 14),
           ],
@@ -671,54 +594,6 @@ class _BCallScreenState extends State<BCallScreen> {
     );
   }
 
-  /// 选择端侧 AI 音色（iOS 16+ 且模型已导入才真正生效）
-  Future<void> _selectRvcVoice(String id) async {
-    setState(() {
-      Globals.voiceModel = id;
-      // 选音色必须同时开自定义采集，否则 Zego 用系统麦克风直采，
-      // 变声链路根本没接上，听到的还是原声（v2 之前的坑）
-      if (id.isNotEmpty) Globals.useNativeVoice = true;
-    });
-    await Globals.saveVoiceModel(id);
-    // 选完立刻预热模型，别等到接听才编译
-    if (id.isNotEmpty) RbVoice.instance.preload(id);
-    if (!mounted) return;
-    bool ok = false;
-    if (_zego.isPublishing) {
-      ok = await _zego.setVoiceModel(id);
-    }
-    if (!mounted) return;
-    String msg;
-    if (id.isEmpty) {
-      msg = '已切回原声（WSOLA 变调）';
-    } else if (!_zego.isPublishing) {
-      msg = '已选择 ${Globals.voiceLabel(id)}，重新接听后生效';
-    } else if (ok) {
-      msg = '${Globals.voiceLabel(id)} 模型已装载，实时生效';
-    } else {
-      msg = '${Globals.voiceLabel(id)} 未装载：需 iOS 16+ 且模型放进 Documents/rvc';
-    }
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
-    );
-  }
-
-  Future<void> _toggleNativeVoice() async {
-    final bool next = !Globals.useNativeVoice;
-    setState(() {
-      Globals.useNativeVoice = next;
-    });
-    if (_zego.isPublishing) {
-      await _zego.setNativeVoicePitch(next ? Globals.nativeVoicePitch : 0.0);
-    }
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(next ? '原生变声已开启，重新接听后生效' : '原生变声已关闭'),
-        duration: const Duration(seconds: 2),
-      ),
-    );
-  }
   Widget _chipBox(String label, bool selected, VoidCallback onTap) {
     return Pressable(
       onTap: onTap,

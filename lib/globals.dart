@@ -87,6 +87,16 @@ const List<VoicePreset> kVoicePresets = <VoicePreset>[
   VoicePreset('f_extra_2', '甜妹', 'female', 254.5),
 ];
 
+/// 下拉里的展示顺序：除「原声」外的 20 个音色整表打乱。
+/// 用固定种子，保证每次冷启动顺序一致（不会今天一个样、明天一个样）。
+/// 只改展示顺序，presetId 仍是 id，变声参数完全不受影响。
+final List<VoicePreset> kVoicePresetOrder = <VoicePreset>[
+  kVoicePresets.first,
+  ...(List<VoicePreset>.from(
+    kVoicePresets.where((VoicePreset p) => !p.isOff),
+  )..shuffle(math.Random(20261203))),
+];
+
 class Globals {
   // ======== Zego 配置 ========
   static const int zegoAppId = 491443522;
