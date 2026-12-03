@@ -188,10 +188,14 @@ class _BCallScreenState extends State<BCallScreen> {
     await _zego.setNativeVoicePitch(semi); // 未接通时只是记住，接听推流后再补
     if (!mounted) return;
     setState(() {});
+    // 通话中才需要考虑“这通能不能当场生效”：如果这通是从「原声」接的，
+    // 原生采集压根没起，再改音色也只能等下一通。
+    final String timing = !_zego.isPublishing
+        ? '（接听后生效）'
+        : (_zego.isNativeCaptureOn ? '' : '（本通从原声开始，下一通生效）');
     _snack(p.isOff
         ? '已切回原声'
-        : '${p.name} · ${semi >= 0 ? '+' : ''}${semi.toStringAsFixed(1)} 半音'
-            '${_zego.isPublishing ? '' : '（接听后生效）'}');
+        : '${p.name} · ${semi >= 0 ? '+' : ''}${semi.toStringAsFixed(1)} 半音$timing');
   }
 
   Future<void> _openPresetPicker() async {

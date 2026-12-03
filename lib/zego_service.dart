@@ -52,6 +52,10 @@ class ZegoService {
 
   bool get isPublishing => _publishing;
 
+  /// 这一通是否已经在跑原生采集（WSOLA 变声链路）。
+  /// 界面据此判断：通话中手动切预设时，能不能当场生效。
+  bool get isNativeCaptureOn => _customCapture;
+
   Future<void> init() async {
     if (_initialized) return;
     final ZegoEngineProfile profile = ZegoEngineProfile(
