@@ -1,0 +1,8 @@
+torch==2.2.2
+torchaudio==2.2.2
+transformers==4.40.2
+safetensors==0.4.3
+coremltools==7.2
+numpy<2
+soundfile==0.12.1
+praat-parselmouth==0.4.3
