@@ -70,8 +70,10 @@ class _BCallScreenState extends State<BCallScreen> {
       if (mounted) setState(() {});
       RbVoice.instance.logf('来电 ${_number}，开始预热');
       // 来电就开始预热麦克风引擎：把 VPIO 初始化提前到 Zego 枚举设备之前，
-      // 避免接听瞬间两边抢 AVFCapture 全局锁导致闪退
-      RbVoice.instance.prewarm();
+      // 避免接听瞬间两边抢 AVFCapture 全局锁导致闪退。
+      // 关键：把当前预设的音调一起带过去，否则 shifter 会用默认 8 半音建好，
+      // 之后接听再传预设值也改不动（已经在跑的引擎不会重建）。
+      RbVoice.instance.prewarm(pitch: Globals.nativeVoicePitch);
       _createRecord();
       AudioManager().startRing(); // B 端振铃
     } else if (type == 'hangup' || type == 'reject') {
@@ -112,7 +114,7 @@ class _BCallScreenState extends State<BCallScreen> {
     // 等麦克风引擎（含 VPIO）先就绪，最多等 1.5 秒；没就绪也继续，
     // 原生侧还有 3 秒兜底，绝不会把接听流程卡死
     final int warm = await RbVoice.instance
-        .prewarm()
+        .prewarm(pitch: Globals.nativeVoicePitch)
         .timeout(const Duration(milliseconds: 1500), onTimeout: () => 0);
     RbVoice.instance.logf('接听：预热结果 rate=$warm');
     RbVoice.instance.logFootprint('接听前');
@@ -120,6 +122,17 @@ class _BCallScreenState extends State<BCallScreen> {
     RbVoice.instance.logf('接听：已发出 accept，开始推流');
     await _zego.startPublish(); // 推自己的麦克风流
     RbVoice.instance.logf('接听：推流流程结束');
+    // 变声链路没起来时明确提示，避免「对象说完全没变声」而这边毫不知情
+    final String? fallback = _zego.voiceFallbackReason;
+    if (fallback != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(fallback),
+          duration: const Duration(seconds: 5),
+          backgroundColor: const Color(0xFFB3261E),
+        ),
+      );
+    }
     if (_recordId.isNotEmpty) {
       await Globals.updateCallRecord(_recordId, answered: true);
     }

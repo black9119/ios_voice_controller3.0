@@ -140,7 +140,14 @@ class Globals {
     if (p.f0Hz <= 0) return 0.0;
     final double raw =
         12.0 * (math.log(p.f0Hz / myBaseHz) / math.log(2.0)) + presetOffset;
-    return raw.clamp(-12.0, 12.0).toDouble();
+    final double clamped = raw.clamp(-12.0, 12.0).toDouble();
+    // WSOLA 只改音高不改音色：±3 半音以内过一遍 Opus/AAC 编码，人耳几乎分不出，
+    // 表现就是「选了跟没选一样」。同方向偏移不足 4 半音时兜底到 4 半音，
+    // 保证 20 条预设每条都能听出区别（方向不变，不会把男声变女声）。
+    if (clamped.abs() < 4.0) {
+      return clamped.isNegative ? -4.0 : 4.0;
+    }
+    return clamped;
   }
 
   static Future<void> savePreset(String id) async {

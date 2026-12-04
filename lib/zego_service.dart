@@ -56,6 +56,10 @@ class ZegoService {
   /// 界面据此判断：通话中手动切预设时，能不能当场生效。
   bool get isNativeCaptureOn => _customCapture;
 
+  /// 变声链路没起来时的原因（非空表示这一通实际是原声）。
+  /// 以前只在 debugPrint 里打，界面上完全看不出来，用户会以为「变声没效果」。
+  String? voiceFallbackReason;
+
   Future<void> init() async {
     if (_initialized) return;
     final ZegoEngineProfile profile = ZegoEngineProfile(
@@ -331,6 +335,7 @@ class ZegoService {
 
   /// 起原生采集并把处理后的 PCM 喂回 Zego
   Future<void> _startNativeCapture() async {
+    voiceFallbackReason = null;
     try {
       RbVoice.instance.onPcm = _onNativePcm;
       // 顺序很关键：先起我们自己的采集引擎（含系统 VPIO），再让 Zego 接管自定义采集。
@@ -343,7 +348,9 @@ class ZegoService {
       if (_nativeSampleRate <= 0) {
         // 自己的采集没起来，回退 Zego 自带麦克风，至少能通话
         _customCapture = false;
+        voiceFallbackReason = '变声引擎没启动（采集采样率为 0），这一通是原声';
         debugPrint('[RbVoice] 采集没起来，回退 Zego 自带麦克风');
+        RbVoice.instance.logf('采集没起来，回退 Zego 自带麦克风');
         await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
         await ZegoExpressEngine.instance.muteMicrophone(false);
         return;
@@ -357,7 +364,9 @@ class ZegoService {
       debugPrint('[RbVoice] 采集启动 rate=$_nativeSampleRate voice=${Globals.voiceModel}');
     } catch (e) {
       _customCapture = false;
+      voiceFallbackReason = '变声引擎启动异常（$e），这一通是原声';
       debugPrint('[RbVoice] 采集启动失败: $e');
+      RbVoice.instance.logf('采集启动失败: $e，回退原声');
       try {
         await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
         await ZegoExpressEngine.instance.muteMicrophone(false);

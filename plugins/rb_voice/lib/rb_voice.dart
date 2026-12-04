@@ -68,11 +68,14 @@ class RbVoice {
   /// VPIO 初始化会走 AVFCapture 的全局设备锁，如果和 Zego 首次枚举设备同时发生
   /// 就会死锁（接听瞬间闪退）。所以进通话页、选音色时先起好，接听只做轻量校正。
   /// 返回采集采样率，0 表示没起来。
-  Future<int> prewarm() async {
+  ///
+  /// [pitch] 预热时就把当前预设的半音带上：shifter 是按这个值创建并做变调的，
+  /// 预热不传就会用插件默认的 8.0，之后 enable 传别的值也改不动已经在跑的那个。
+  Future<int> prewarm({double pitch = 8.0}) async {
     await _hook();
     try {
       final dynamic rate = await _channel
-          .invokeMethod<dynamic>('prewarm')
+          .invokeMethod<dynamic>('prewarm', <String, dynamic>{'pitch': pitch})
           .timeout(const Duration(seconds: 6));
       if (rate is int) return rate;
       if (rate is num) return rate.toInt();

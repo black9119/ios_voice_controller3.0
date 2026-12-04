@@ -220,6 +220,14 @@ static void rb_log_footprint(NSString *tag) {
     // 进通话页先把麦克风引擎（含 VPIO）起好。
     // VPIO 初始化会走 AVFCapture 的全局设备锁，和 Zego 首次枚举设备撞上就是死锁；
     // 提前几秒起好，接听时只做轻量校正，彻底避开这条锁路径。
+    // 预热时就要把当前预设的音调带进来：shifter 是按 _pitch 建的，
+    // 这里不设就只能用默认 8.0，用户选了别的预设也听不出变化。
+    NSNumber *prePitch = nil;
+    if ([call.arguments isKindOfClass:[NSDictionary class]]) {
+      prePitch = ((NSDictionary *)call.arguments)[@"pitch"];
+    }
+    if ([prePitch isKindOfClass:[NSNumber class]]) _pitch = prePitch.doubleValue;
+    rb_flog(@"prewarm 音调=%.1f 半音", _pitch);
     dispatch_async(_engineQueue, ^{
       BOOL ok = [self startEngine];
       dispatch_async(dispatch_get_main_queue(), ^{
@@ -305,10 +313,13 @@ static void rb_log_footprint(NSString *tag) {
 
 - (BOOL)startEngine {
   if (_running && _engine) {
-    // 预热已经起好引擎：这里什么都不做。
-    // 千万不能再 setActive —— Zego 此刻正在为自己那套 IO 激活会话，
-    // 两边同时 setActive 会互相等，主线程被看门狗打死就是闪退。
-    rb_flog(@"引擎已在运行，直接复用 rate=%d（不重复激活会话）", _sampleRate);
+    // 预热已经起好引擎：这里只做音调同步，不能再 setActive —— Zego 此刻正在
+    // 为自己那套 IO 激活会话，两边同时 setActive 会互相等，主线程被看门狗打死就是闪退。
+    if (_shifter) {
+      rb_wsola_set_pitch(_shifter, (float)_pitch);
+    }
+    rb_flog(@"引擎已在运行，复用 rate=%d，音调同步为 %.1f 半音（不重复激活会话）",
+            _sampleRate, _pitch);
     return YES;
   }
   if (_running) return YES;
