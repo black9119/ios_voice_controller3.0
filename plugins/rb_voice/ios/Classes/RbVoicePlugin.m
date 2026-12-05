@@ -99,7 +99,9 @@ static void rb_log_footprint(NSString *tag) {
   int _pendN;
   int _pendCap;
   BOOL _busy;
-  int _rvcDropped;      // 因推理跟不上被丢弃的样本数
+  int _rvcDropped;
+  int _rvcFlush;                   // 短句补尾次数
+  CFTimeInterval _lastInTime;      // 最后一次收到麦克风数据的时刻
   double _rvcMsTotal;   // 累计推理耗时，用于算 RTF
   int _rvcBlocks;
 }
@@ -273,7 +275,7 @@ static void rb_log_footprint(NSString *tag) {
     if (old) rb_rvc_destroy(old);
     _voice = [v copy];
     if (!rb_rvc_platform_supported()) {
-      rb_flog(@"系统低于 iOS 16，端侧变声不可用，回退 WSOLA");
+      rb_flog(@"模型未就绪或系统不支持，回退 WSOLA");
       return;
     }
     if (_voice.length == 0) return;
@@ -507,18 +509,32 @@ static void rb_log_footprint(NSString *tag) {
 
 - (void)drainRvc {
   int guard = 0;
-  while (guard++ < 64) {
+  // RVC 一句需要 2.32 秒才凑满一片，之后还要把结果慢慢抽出来，
+  // 所以循环上限比 WSOLA 大：一片最多吐出 57 个 100ms 块。
+  while (guard++ < 600) {
     float in[RB_WORK_CHUNK];
     int n = 0;
+    BOOL flushNow = NO;
     @synchronized(self) {
-      if (!_running || !_rvcReady || !_rvc || _pendN <= 0) {
+      if (!_running || !_rvcReady || !_rvc) {
         _busy = NO;
         return;
       }
-      n = _pendN < RB_WORK_CHUNK ? _pendN : RB_WORK_CHUNK;
-      memcpy(in, _pend, (size_t)n * sizeof(float));
-      memmove(_pend, _pend + n, (size_t)(_pendN - n) * sizeof(float));
-      _pendN -= n;
+      if (_pendN > 0) {
+        n = _pendN < RB_WORK_CHUNK ? _pendN : RB_WORK_CHUNK;
+        memcpy(in, _pend, (size_t)n * sizeof(float));
+        memmove(_pend, _pend + n, (size_t)(_pendN - n) * sizeof(float));
+        _pendN -= n;
+        _lastInTime = CFAbsoluteTimeGetCurrent();
+      } else if (rb_rvc_pending(_rvc) <= 0) {
+        if (rb_rvc_partial(_rvc) > 0 &&
+            (CFAbsoluteTimeGetCurrent() - _lastInTime) > 0.12) {
+          flushNow = YES; // 用户停下来了：把不满一片的余量补零算掉，短句才出音
+        } else {
+          _busy = NO;
+          return;
+        }
+      }
     }
 
     float out[RB_WORK_CHUNK * 2];
@@ -528,7 +544,13 @@ static void rb_log_footprint(NSString *tag) {
     @synchronized(self) {
       if (_rvcReady && _rvc) {
         @try {
-          outN = rb_rvc_process(_rvc, in, n, out, RB_WORK_CHUNK * 2);
+          if (flushNow) {
+            rb_rvc_flush(_rvc);
+            _rvcFlush++ ;
+            outN = 0;
+          } else {
+            outN = rb_rvc_process(_rvc, n > 0 ? in : NULL, n, out, RB_WORK_CHUNK * 2);
+          }
         } @catch (NSException *e) {
           NSLog(@"[RbRvc] 处理异常: %@", e.reason);
           outN = 0;
@@ -540,9 +562,9 @@ static void rb_log_footprint(NSString *tag) {
     _rvcBlocks++;
     if (_rvcBlocks % 40 == 0) {
       // 每 40 块汇报：单块 ms / RTF（>1 说明跑不赢实时，会卡顿断续）
-      double rtf = (_rvcMsTotal / 40.0) / 120.0;
-      rb_flog(@"RTF=%.2f 单块=%.0fms 丢弃样本=%d 积压=%d",
-              rtf, _rvcMsTotal / 40.0, _rvcDropped, _pendN);
+      double rtf = (_rvcMsTotal / 40.0) / (RB_WORK_CHUNK / 48.0);
+      rb_flog(@"RTF=%.2f 单块=%.0fms 丢弃样本=%d 积压=%d flush=%d",
+              rtf, _rvcMsTotal / 40.0, _rvcDropped, _pendN, _rvcFlush);
       rb_log_footprint(@"推理中");
       _rvcMsTotal = 0.0;
       _rvcBlocks = 0;
