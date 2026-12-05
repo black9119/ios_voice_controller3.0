@@ -11,6 +11,15 @@
 #import <onnxruntime/onnxruntime_c_api.h>
 #endif
 
+// CoreML EP 工厂头：框架 Headers 下与 c_api 同目录，路径同样兜底
+#if __has_include(<onnxruntime/coreml_provider_factory.h>)
+#import <onnxruntime/coreml_provider_factory.h>
+#elif __has_include("coreml_provider_factory.h")
+#import "coreml_provider_factory.h"
+#elif __has_include(<onnxruntime/coreml/coreml_provider_factory.h>)
+#import <onnxruntime/coreml/coreml_provider_factory.h>
+#endif
+
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -565,8 +574,18 @@ rb_rvc *rb_rvc_create(const char *modelsDir, const char *voice) {
   if (!c->ort) return c;
   if (c->ort->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "rb_rvc", &c->env) != NULL) return c;
   if (c->ort->CreateSessionOptions(&c->so) != NULL) return c;
-  c->ort->SetIntraOpNumThreads(c->so, 2);
+  // A11 有 2 大核 + 2 小核：内并行线程从 2 提到 3，CPU 剩余算子也能吃满
+  c->ort->SetIntraOpNumThreads(c->so, 3);
   c->ort->SetSessionGraphOptimizationLevel(c->so, ORT_ENABLE_ALL);
+  // 挂上框架内已链接的 CoreML EP：兼容算子下放 GPU/ANE，不兼容节点仍自动走 CPU。
+  // 挂载失败不致命，继续纯 CPU 推理；日志里能看到是否挂上。
+  OrtStatus *cmSt = OrtSessionOptionsAppendExecutionProvider_CoreML(c->so, 0x002u /* COREML_FLAG_ENABLE_ON_SUBGRAPH */);
+  if (cmSt) {
+    NSLog(@"[RbRvc] CoreML EP 未挂载，回退纯 CPU: %s", c->ort->GetErrorMessage(cmSt));
+    c->ort->ReleaseStatus(cmSt);
+  } else {
+    NSLog(@"[RbRvc] CoreML EP 已挂载（子图下放）");
+  }
   if (c->ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &c->mem) != NULL) return c;
 
   rb_load_voice(c, voice, modelsDir);
