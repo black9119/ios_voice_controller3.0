@@ -296,12 +296,11 @@ static void rb_log_footprint(NSString *tag) {
 - (void)applySessionCategory {
   NSError *err = nil;
   AVAudioSession *session = [AVAudioSession sharedInstance];
-  // DefaultToSpeaker：来电阶段预热引擎时，铃声仍然从扬声器外放，
-  // 不会被 playAndRecord 默认的听筒路由闷成很小的声音
+  // 通话默认走听筒，不强制 DefaultToSpeaker：避免接通后被钉成扬声器外放，
+  // 外放声音又被自身麦克风回收送回对方形成回声。
   [session setCategory:AVAudioSessionCategoryPlayAndRecord
                    mode:AVAudioSessionModeVoiceChat
-                options:(AVAudioSessionCategoryOptionAllowBluetooth |
-                         AVAudioSessionCategoryOptionDefaultToSpeaker)
+                options:AVAudioSessionCategoryOptionAllowBluetooth
                   error:&err];
   [session setPreferredSampleRate:48000.0 error:nil];
   [session setPreferredIOBufferDuration:0.01 error:nil];

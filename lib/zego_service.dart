@@ -351,6 +351,8 @@ class ZegoService {
         voiceFallbackReason = '变声引擎没启动（采集采样率为 0），这一通是原声';
         debugPrint('[RbVoice] 采集没起来，回退 Zego 自带麦克风');
         RbVoice.instance.logf('采集没起来，回退 Zego 自带麦克风');
+        // 原生采集没起来，先停掉残留引擎，避免和 Zego 自带麦抢音频会话
+        await RbVoice.instance.stop();
         await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
         await ZegoExpressEngine.instance.muteMicrophone(false);
         return;
@@ -368,6 +370,7 @@ class ZegoService {
       debugPrint('[RbVoice] 采集启动失败: $e');
       RbVoice.instance.logf('采集启动失败: $e，回退原声');
       try {
+        await RbVoice.instance.stop();
         await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
         await ZegoExpressEngine.instance.muteMicrophone(false);
       } catch (_) {}
@@ -376,7 +379,8 @@ class ZegoService {
 
   /// 通话中切换音色（iOS 16+ 才可能生效，iOS 12 上直接返回 false）
   Future<bool> setVoiceModel(String id) async {
-    Globals.voiceModel = id;
+    await Globals.saveVoiceModel(id);
+    voiceFallbackReason = null;
     if (!_customCapture) return false;
     try {
       return await RbVoice.instance.setVoice(id);

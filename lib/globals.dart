@@ -150,9 +150,15 @@ class Globals {
     return clamped;
   }
 
+  /// 依据当前所选端侧音色 / 变声预设，重算是否走「自定义采集 + 端侧变声」链路。
+  static void recomputeUseNativeVoice() {
+    useNativeVoice = voiceModel.isNotEmpty || presetId != 'off';
+  }
+
   static Future<void> savePreset(String id) async {
     presetId = id;
     nativeVoicePitch = semiFor(currentPreset);
+    recomputeUseNativeVoice();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kPresetId, id);
   }
@@ -184,8 +190,26 @@ class Globals {
   // ======== 端侧 RVC 音色（仅在 iOS 16+ 且模型就位时生效） ========
   /// 可选音色：id 对应 App 沙盒 Documents/rvc/<id>.mlmodelc
   static const List<List<String>> voiceModels = <List<String>>[
-    <String>['male_youth', '男青年'],
-    <String>['female_youth', '女青年'],
+    <String>['01', '青年男声'],
+    <String>['02', '少年偏瘦男声'],
+    <String>['03', '男声09号'],
+    <String>['04', '沙哑烟嗓'],
+    <String>['05', '男声01号'],
+    <String>['06', '男声02号'],
+    <String>['07', '男声03号'],
+    <String>['08', '男声06号'],
+    <String>['09', '男声07号'],
+    <String>['10', '男声10号'],
+    <String>['11', '可可'],
+    <String>['12', '石榴'],
+    <String>['13', '学姐'],
+    <String>['14', '佩佩'],
+    <String>['15', '云儿'],
+    <String>['16', '小秋少羽'],
+    <String>['17', '婉心'],
+    <String>['18', '诗韵'],
+    <String>['19', 'OI'],
+    <String>['20', '雅琳御姐'],
   ];
 
   /// 当前音色 id，空字符串 = 不启用 RVC（走 WSOLA 变调）
@@ -231,15 +255,16 @@ class Globals {
     final int lv = prefs.getInt(_kDenoiseLevel) ?? 1;
     denoiseLevel = lv < 0 ? 0 : (lv > 2 ? 2 : lv);
     nativeVoicePitch = semiFor(currentPreset);
-    // 2.0：只要上次选过 AI 音色或变声预设，冷启动也直接走
+    // 2.0：只要上次选过端侧音色或变声预设，冷启动也直接走
     // 「自定义采集 + 端侧变声」；否则会退化成 Zego 系统麦克风直采，听到的是原声。
-    useNativeVoice = voiceModel.isNotEmpty || presetId != 'off';
+    recomputeUseNativeVoice();
   }
 
   static Future<void> saveVoiceModel(String id) async {
+    voiceModel = id;
+    recomputeUseNativeVoice();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kVoiceModel, id);
-    voiceModel = id;
   }
 
   static Future<void> loadRole() async {

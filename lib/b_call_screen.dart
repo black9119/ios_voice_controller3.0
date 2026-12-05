@@ -68,12 +68,12 @@ class _BCallScreenState extends State<BCallScreen> {
       _number = (data['number'] ?? '').toString();
       _status = 'ringing';
       if (mounted) setState(() {});
-      RbVoice.instance.logf('来电 ${_number}，开始预热');
-      // 来电就开始预热麦克风引擎：把 VPIO 初始化提前到 Zego 枚举设备之前，
-      // 避免接听瞬间两边抢 AVFCapture 全局锁导致闪退。
-      // 关键：把当前预设的音调一起带过去，否则 shifter 会用默认 8 半音建好，
-      // 之后接听再传预设值也改不动（已经在跑的引擎不会重建）。
-      RbVoice.instance.prewarm(pitch: Globals.nativeVoicePitch);
+      RbVoice.instance.logf('来电 ${_number}');
+      // 仅在启用原生变声时才预热麦克风引擎：原声/系统麦模式下不起 VPIO，
+      // 避免与 Zego 引擎抢 AVFCapture 全局锁导致振铃阶段闪退。
+      if (Globals.useNativeVoice) {
+        RbVoice.instance.prewarm(pitch: Globals.nativeVoicePitch);
+      }
       _createRecord();
       AudioManager().startRing(); // B 端振铃
     } else if (type == 'hangup' || type == 'reject') {
@@ -111,12 +111,15 @@ class _BCallScreenState extends State<BCallScreen> {
     await AudioManager().stop(); // 先停铃声，再开麦
     setState(() => _status = 'in_call');
     _startTimer();
-    // 等麦克风引擎（含 VPIO）先就绪，最多等 1.5 秒；没就绪也继续，
-    // 原生侧还有 3 秒兜底，绝不会把接听流程卡死
-    final int warm = await RbVoice.instance
-        .prewarm(pitch: Globals.nativeVoicePitch)
-        .timeout(const Duration(milliseconds: 1500), onTimeout: () => 0);
-    RbVoice.instance.logf('接听：预热结果 rate=$warm');
+    // 仅在启用原生变声时预热引擎；原声模式不起 VPIO，避免与 Zego 抢锁。
+    if (Globals.useNativeVoice) {
+      // 等麦克风引擎（含 VPIO）先就绪，最多等 1.5 秒；没就绪也继续，
+      // 原生侧还有 3 秒兜底，绝不会把接听流程卡死
+      final int warm = await RbVoice.instance
+          .prewarm(pitch: Globals.nativeVoicePitch)
+          .timeout(const Duration(milliseconds: 1500), onTimeout: () => 0);
+      RbVoice.instance.logf('接听：预热结果 rate=$warm');
+    }
     RbVoice.instance.logFootprint('接听前');
     await _zego.send(<String, dynamic>{'type': 'accept'});
     RbVoice.instance.logf('接听：已发出 accept，开始推流');
@@ -191,14 +194,15 @@ class _BCallScreenState extends State<BCallScreen> {
     );
   }
 
-  Future<void> _applyPreset(VoicePreset p) async {
+  Future<void> _applyVoiceModel(String id) async {
     setState(() {
-      Globals.presetId = p.id;
-      if (!p.isOff) Globals.useNativeVoice = true;
+      Globals.voiceModel = id;
     });
-    await Globals.savePreset(p.id);
-    final double semi = Globals.semiFor(p);
-    await _zego.setNativeVoicePitch(semi); // 未接通时只是记住，接听推流后再补
+    await Globals.saveVoiceModel(id);
+    // 选好就预编译模型，接听那一刻直接开采集出声，不再现编译
+    if (id.isNotEmpty) {
+      RbVoice.instance.preload(id);
+    }
     if (!mounted) return;
     setState(() {});
     // 通话中才需要考虑“这通能不能当场生效”：如果这通是从「原声」接的，
@@ -206,32 +210,28 @@ class _BCallScreenState extends State<BCallScreen> {
     final String timing = !_zego.isPublishing
         ? '（接听后生效）'
         : (_zego.isNativeCaptureOn ? '' : '（本通从原声开始，下一通生效）');
-    _snack(p.isOff
-        ? '已切回原声'
-        : '${p.name} · ${semi >= 0 ? '+' : ''}${semi.toStringAsFixed(1)} 半音$timing');
+    _snack(id.isEmpty ? '已切回原声' : '${Globals.voiceLabel(id)}$timing');
   }
 
   Future<void> _openPresetPicker() async {
-    final VoicePreset? picked = await showCupertinoModalPopup<VoicePreset>(
+    final String? picked = await showCupertinoModalPopup<String>(
       context: context,
       builder: (BuildContext c) => _sheet(
-        title: '变声预设',
+        title: '端侧音色',
         child: ListView(
           padding: EdgeInsets.zero,
           children: <Widget>[
             _sheetHeader('原声'),
-            _presetTile(kVoicePresetOrder.first),
-            _sheetHeader('20 个音色（已打乱顺序）'),
-            ...kVoicePresetOrder
-                .where((VoicePreset p) => !p.isOff)
-                .map(_presetTile),
+            _modelTile(const <String>['', '原声（关闭变声）']),
+            _sheetHeader('20 个端侧 RVC 音色'),
+            ...Globals.voiceModels.map(_modelTile),
             const SizedBox(height: 12),
           ],
         ),
       ),
     );
     if (picked == null) return;
-    await _applyPreset(picked);
+    await _applyVoiceModel(picked);
   }
 
   Widget _sheet({required String title, required Widget child}) {
@@ -287,26 +287,23 @@ class _BCallScreenState extends State<BCallScreen> {
     );
   }
 
-  Widget _presetTile(VoicePreset p) {
-    final bool sel = Globals.presetId == p.id;
+  Widget _modelTile(List<String> m) {
+    final String id = m[0];
+    final String name = m[1];
+    final bool sel = Globals.voiceModel == id;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: () => Navigator.of(context).pop(p),
+      onTap: () => Navigator.of(context).pop(id),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
         color: sel ? const Color(0x1F0A84FF) : Colors.transparent,
         child: Row(
           children: <Widget>[
             Text(
-              p.name,
+              name,
               style: const TextStyle(color: Colors.white, fontSize: 15),
             ),
             const Spacer(),
-            if (!p.isOff)
-              Text(
-                '${p.f0Hz.toStringAsFixed(0)}Hz',
-                style: const TextStyle(color: Color(0x66FFFFFF), fontSize: 12),
-              ),
             if (sel)
               const Padding(
                 padding: EdgeInsets.only(left: 8),
@@ -521,8 +518,6 @@ class _BCallScreenState extends State<BCallScreen> {
   }
 
   Widget _buildPanel() {
-    final VoicePreset cur = Globals.currentPreset;
-    final double semi = Globals.semiFor(cur);
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
       child: GlassPanel(
@@ -540,12 +535,17 @@ class _BCallScreenState extends State<BCallScreen> {
                 style: TextStyle(color: Colors.white, fontSize: 15),
               ),
               const SizedBox(height: 10),
-              _pickerRow(label: '变声预设', value: cur.name, onTap: _openPresetPicker),
+              _pickerRow(
+                  label: '端侧音色',
+                  value: Globals.voiceModel.isEmpty
+                      ? '原声'
+                      : Globals.voiceLabel(Globals.voiceModel),
+                  onTap: _openPresetPicker),
               const SizedBox(height: 6),
               Text(
-                cur.isOff
+                Globals.voiceModel.isEmpty
                     ? '不变声，系统直采原声'
-                    : '目标 ${cur.f0Hz.toStringAsFixed(0)}Hz · 我的 ${Globals.myBaseHz.toStringAsFixed(0)}Hz → ${semi >= 0 ? '+' : ''}${semi.toStringAsFixed(1)} 半音',
+                    : '已装载端侧音色：${Globals.voiceLabel(Globals.voiceModel)}',
                 style: const TextStyle(color: Color(0x99FFFFFF), fontSize: 11),
               ),
               const SizedBox(height: 10),
