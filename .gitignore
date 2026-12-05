@@ -45,3 +45,6 @@ app.*.map.json
 # iOS build artifacts (unsigned IPA / zip archives)
 *.ipa
 Runner-unsigned-ipa.zip
+
+# 端侧 ONNX Runtime 静态框架（pod install 自动下载，不入库）
+plugins/rb_voice/ios/Frameworks/

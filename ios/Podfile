@@ -12,6 +12,64 @@ require File.expand_path(File.join('packages', 'flutter_tools', 'bin', 'podhelpe
 
 flutter_ios_podfile_setup
 
+# ---------------------------------------------------------------------------
+# ONNX Runtime 静态框架准备
+# 官方 CocoaPods 源 download.onnxruntime.ai 已失效（404），改为从 NuGet 包里
+# 取出 iOS arm64 设备切片，放进插件目录供 rb_voice 的 vendored_frameworks 引用。
+# 仓库不放这 46MB 二进制，pod install 时自动补齐，已存在则跳过。
+# ---------------------------------------------------------------------------
+require 'fileutils'
+require 'tmpdir'
+
+ort_xcf = File.expand_path('../plugins/rb_voice/ios/Frameworks/onnxruntime.xcframework', __dir__)
+ort_bin = File.join(ort_xcf, 'ios-arm64', 'onnxruntime.framework', 'onnxruntime')
+
+unless File.exist?(ort_bin)
+  puts '=== 准备 ONNX Runtime 静态框架（来源 NuGet）==='
+  tmp = File.join(Dir.tmpdir, 'ort_prepare')
+  FileUtils.rm_rf(tmp)
+  FileUtils.mkdir_p(tmp)
+  nupkg = File.join(tmp, 'ort.nupkg')
+  url = 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.30.0/microsoft.ml.onnxruntime.1.30.0.nupkg'
+  system("curl -fsSL --retry 3 -o \"#{nupkg}\" \"#{url}\"") || abort('下载 ONNX Runtime 失败')
+  system("unzip -o -q \"#{nupkg}\" \"runtimes/ios/native/onnxruntime.xcframework.zip\" -d \"#{tmp}\"") || abort('解包 ONNX Runtime 失败')
+  system("unzip -o -q \"#{tmp}/runtimes/ios/native/onnxruntime.xcframework.zip\" -d \"#{tmp}/xcf\"") || abort('解包 ONNX Runtime 芯包失败')
+  src = File.join(tmp, 'xcf', 'onnxruntime.xcframework', 'ios-arm64')
+  abort('解包后找不到 ios-arm64 切片') unless File.directory?(src)
+  FileUtils.mkdir_p(File.join(ort_xcf, 'ios-arm64'))
+  FileUtils.cp_r(File.join(src, '.'), File.join(ort_xcf, 'ios-arm64'))
+  File.write(File.join(ort_xcf, 'Info.plist'), <<~PLIST)
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>AvailableLibraries</key>
+      <array>
+        <dict>
+          <key>BinaryPath</key>
+          <string>onnxruntime.framework/onnxruntime</string>
+          <key>LibraryIdentifier</key>
+          <string>ios-arm64</string>
+          <key>LibraryPath</key>
+          <string>onnxruntime.framework</string>
+          <key>SupportedArchitectures</key>
+          <array>
+            <string>arm64</string>
+          </array>
+          <key>SupportedPlatform</key>
+          <string>ios</string>
+        </dict>
+      </array>
+      <key>CFBundlePackageType</key>
+      <string>XFWK</string>
+      <key>XCFrameworkFormatVersion</key>
+      <string>1.0</string>
+    </dict>
+    </plist>
+  PLIST
+  puts '=== ONNX Runtime 准备完成 ==='
+end
+
 target 'Runner' do
   use_frameworks!
   use_modular_headers!

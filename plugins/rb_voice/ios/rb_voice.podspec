@@ -11,8 +11,10 @@ Pod::Spec.new do |s|
   s.public_header_files = 'Classes/**/*.h'
   s.ios.deployment_target = '12.0'
   s.dependency 'Flutter'
-  s.dependency 'onnxruntime-c', '1.30.0'
-  s.frameworks       = 'AVFoundation', 'AudioToolbox', 'CoreAudio', 'Accelerate'
+  # ONNX Runtime 直接随插件内置：官方 pod 源 download.onnxruntime.ai 已失效，改为自带设备切片
+  s.vendored_frameworks = 'Frameworks/onnxruntime.xcframework'
+  s.frameworks       = 'AVFoundation', 'AudioToolbox', 'CoreAudio', 'Accelerate', 'CoreML', 'CoreFoundation', 'CoreGraphics'
+  s.libraries        = 'c++'
   s.requires_arc     = true
   s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES' }
 end
