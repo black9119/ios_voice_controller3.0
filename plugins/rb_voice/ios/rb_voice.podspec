@@ -9,7 +9,7 @@ Pod::Spec.new do |s|
   s.source           = { :path => '.' }
   s.source_files     = 'Classes/**/*.{h,m,c}'
   s.public_header_files = 'Classes/**/*.h'
-  s.ios.deployment_target = '18.0'
+  s.ios.deployment_target = '12.0'
   s.dependency 'Flutter'
   s.dependency 'onnxruntime-c', '1.30.0'
   s.frameworks       = 'AVFoundation', 'AudioToolbox', 'CoreAudio', 'Accelerate'

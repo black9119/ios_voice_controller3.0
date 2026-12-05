@@ -119,7 +119,11 @@ static void rb_randn(uint64_t *s, float *dst, int n) {
 
 // ---------------- 平台判断 ----------------
 
-int rb_rvc_platform_supported(void) { return 1; }
+int rb_rvc_platform_supported(void) {
+  // 变声只在 iOS 18 及以上真正启用；低版本 App 照常安装运行，自动回退到 WSOLA。
+  if (@available(iOS 18.0, *)) return 1;
+  return 0;
+}
 
 // ---------------- 基频（16k NCCF，10ms 步进，含八度校正） ----------------
 
@@ -539,6 +543,7 @@ static int rb_infer(rb_rvc *c, const float *x16, int n16, int frames, int padTo)
 // ---------------- 对外接口 ----------------
 
 rb_rvc *rb_rvc_create(const char *modelsDir, const char *voice) {
+  if (!rb_rvc_platform_supported()) return NULL;  // iOS 18 以下不加载模型
   rb_rvc *c = (rb_rvc *)calloc(1, sizeof(rb_rvc));
   if (!c) return NULL;
   c->b16Cap = RB_HUB_N * 2;
