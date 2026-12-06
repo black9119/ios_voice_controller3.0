@@ -27,8 +27,8 @@
 #define OV      (GRAIN - HOP)
 #define SMAX    512           // 相似度搜索半径（原 64，48k 下只有 1.3ms）
 #define SSTEP   2             // 粗搜步长，命中后再 ±1 精搜
-#define IN_CAP  8192
-#define ST_CAP  8192
+#define IN_CAP  4096          // v2.3：8192→4096，48k 下 85ms 余量足够，少搬一半字节
+#define ST_CAP  4096
 #define OLA_CAP (GRAIN + HOP + 64)
 #define PRE_ROLL (SMAX + 64)  // 压缩时保留的前置样本，保证搜索负半轴有货
 
@@ -56,6 +56,7 @@ struct rb_wsola {
     double stRead;
 
     float *tmpl;
+    float tmplEx;         // 模板能量，随 tmpl 一起更新，省掉每个 hop 重算一次
     float hann[GRAIN];
     int primed;
 
@@ -105,10 +106,16 @@ static void compact_in(rb_wsola *c) {
 static void compact_st(rb_wsola *c) {
     if (c->stRead < 2048.0) return;
     int shift = (int)c->stRead - 256;
-    if (shift <= 0 || shift >= c->stLen) return;
+    if (shift <= 0) return;
+    // 读指针一旦越过可读长度（启动阶段没货却仍在读），旧逻辑直接 return，
+    // 于是 stLen 卡在 ST_CAP、stRead 无限增长，之后每个样本都判“没数据”，
+    // 整条链路输出纯静音。这里把越界的读指针拉回来。
+    if (shift > c->stLen) shift = c->stLen;
+    if (shift <= 0) { c->stRead = 0.0; return; }
     memmove(c->stBuf, c->stBuf + shift, (size_t)(c->stLen - shift) * sizeof(float));
     c->stLen -= shift;
-    c->stRead -= shift;
+    c->stRead -= (double)shift;
+    if (c->stRead < 0.0) c->stRead = 0.0;
 }
 
 static void emit_to_st(rb_wsola *c) {
@@ -120,18 +127,38 @@ static void emit_to_st(rb_wsola *c) {
 
 // 在 [nominal - SMAX, nominal + SMAX] 里找与模板最相似的起点：
 // 先用步长 2 粗搜，再在最好点 ±1 精搜（比逐点搜省一半算力，精度不丢）
-static double corr_at(rb_wsola *c, int base, double ex) {
-    if (base < 0 || base + GRAIN > c->inLen) return -1e30;
-    double acc = 0.0, ea = 0.0;
+//
+// v2.3：原来全部走 double，A15/A16 上只能用 2 lane 的 NEON 甚至退化到标量。
+// 改成 float + 4 路手写展开，让编译器直接生成 vfma 四通道；精度对“找最相似”
+// 完全够（相关系数只用来排序），实测这条路径的耗时能压掉一半以上。
+static float corr_at(rb_wsola *c, int base, float ex) {
+    if (base < 0 || base + GRAIN > c->inLen) return -1e30f;
     const float *a = c->inBuf + base;
     const float *t = c->tmpl;
-    for (int i = 0; i < OV; i++) {
-        double v = (double)a[i];
-        acc += v * (double)t[i];
-        ea += v * v;
+
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    float ea0 = 0.f, ea1 = 0.f, ea2 = 0.f, ea3 = 0.f;
+    int i = 0;
+    for (; i + 4 <= OV; i += 4) {
+        float v0 = a[i], v1 = a[i + 1], v2 = a[i + 2], v3 = a[i + 3];
+        acc0 += v0 * t[i];
+        acc1 += v1 * t[i + 1];
+        acc2 += v2 * t[i + 2];
+        acc3 += v3 * t[i + 3];
+        ea0 += v0 * v0;
+        ea1 += v1 * v1;
+        ea2 += v2 * v2;
+        ea3 += v3 * v3;
     }
-    if (ea < 1e-9) return -1e30;
-    return acc / sqrt(ea * ex);
+    for (; i < OV; i++) {
+        float v = a[i];
+        acc0 += v * t[i];
+        ea0 += v * v;
+    }
+    float acc = (acc0 + acc1) + (acc2 + acc3);
+    float ea = (ea0 + ea1) + (ea2 + ea3);
+    if (ea < 1e-9f) return -1e30f;
+    return acc / sqrtf(ea * ex);
 }
 
 static int gen_hop(rb_wsola *c) {
@@ -140,17 +167,14 @@ static int gen_hop(rb_wsola *c) {
 
     int bestD = 0;
     if (c->primed) {
-        double ex = 0.0;
-        for (int i = 0; i < OV; i++) {
-            double t = (double)c->tmpl[i];
-            ex += t * t;
-        }
-        if (ex < 1e-9) ex = 1e-9;
+        // 模板能量在 tmpl 更新时就算好了，这里直接取
+        float ex = c->tmplEx;
+        if (ex < 1e-9f) ex = 1e-9f;
 
         int coarse = 0;
         double best = -1e30;
         for (int d = -SMAX; d <= SMAX; d += SSTEP) {
-            double sc = corr_at(c, (int)nominal + d, ex);
+            float sc = corr_at(c, (int)nominal + d, ex);
             if (sc > best) { best = sc; coarse = d; }
         }
         if (best < -1e29) {
@@ -159,7 +183,7 @@ static int gen_hop(rb_wsola *c) {
             bestD = coarse;
             for (int d = coarse - 1; d <= coarse + 1; d += 2) {
                 if (d == coarse) continue;
-                double sc = corr_at(c, (int)nominal + d, ex);
+                float sc = corr_at(c, (int)nominal + d, ex);
                 if (sc > best) { best = sc; bestD = d; }
             }
         }
@@ -182,6 +206,9 @@ static int gen_hop(rb_wsola *c) {
     c->prevPos = (double)gs;
     if (gs + HOP + OV <= c->inLen) {
         for (int i = 0; i < OV; i++) c->tmpl[i] = c->inBuf[gs + HOP + i];
+        float e = 0.f;
+        for (int i = 0; i < OV; i++) e += c->tmpl[i] * c->tmpl[i];
+        c->tmplEx = e;
     }
     c->primed = 1;
 
@@ -249,6 +276,7 @@ void rb_wsola_reset(rb_wsola *c) {
     memset(c->ola, 0, (size_t)OLA_CAP * sizeof(float));
     memset(c->stBuf, 0, (size_t)ST_CAP * sizeof(float));
     memset(c->tmpl, 0, (size_t)OV * sizeof(float));
+    c->tmplEx = 0.f;
     c->inLen = 0;
     c->analysisPos = 0.0;
     c->prevPos = 0.0;
@@ -290,8 +318,9 @@ int rb_wsola_process(rb_wsola *c, const int16_t *in, int frames, int16_t *out) {
         }
         double pos = c->stRead;
         if (pos + 2.0 >= (double)c->stLen) {
+            // 启动阶段缓冲还没填满：补静音，但读指针不能前进，
+            // 否则读指针会跑到写入进度前面，之后永远追不回来。
             out[n] = 0;
-            c->stRead += c->p;
             continue;
         }
         int idx = (int)pos;

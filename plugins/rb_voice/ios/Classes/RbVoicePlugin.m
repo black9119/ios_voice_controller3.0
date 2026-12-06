@@ -95,6 +95,7 @@ static void rb_log_footprint(NSString *tag) {
   NSString *_modelsDir;
   dispatch_queue_t _rvcQueue;
   dispatch_queue_t _engineQueue;
+  dispatch_queue_t _pcmQueue;      // PCM 回传专用队列：绝不走主线程，UI 一卡音频就积压
   float *_pend;
   int _pendN;
   int _pendCap;
@@ -104,6 +105,10 @@ static void rb_log_footprint(NSString *tag) {
   CFTimeInterval _lastInTime;      // 最后一次收到麦克风数据的时刻
   double _rvcMsTotal;   // 累计推理耗时，用于算 RTF
   int _rvcBlocks;
+  // ---- 诊断：v2.3 起每 3 秒打一行，明天真机直接看 voice.log 定位 ----
+  double _wsolaMsTotal;
+  int _wsolaBlocks;
+  double _wsolaMaxMs;
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
@@ -118,6 +123,7 @@ static void rb_log_footprint(NSString *tag) {
   instance->_nsLevel = 1;
   instance->_rvcQueue = dispatch_queue_create("rb_voice.rvc", DISPATCH_QUEUE_SERIAL);
   instance->_engineQueue = dispatch_queue_create("rb_voice.engine", DISPATCH_QUEUE_SERIAL);
+  instance->_pcmQueue = dispatch_queue_create("rb_voice.pcm", DISPATCH_QUEUE_SERIAL);
   NSSetUncaughtExceptionHandler(&rb_uncaught_handler);
   rb_flog(@"=== 插件注册 pid=%d ===", (int)getpid());
   rb_log_footprint(@"启动");
@@ -423,7 +429,14 @@ static void rb_log_footprint(NSString *tag) {
   const float *src = buffer.floatChannelData[0];
   if (!_loggedFirstBuf) {
     _loggedFirstBuf = YES;
-    rb_flog(@"收到第一帧麦克风数据 frames=%d rvc=%d", frames, (int)_rvcReady);
+    BOOL viaRvc = (_rvcReady && _rvc);
+    rb_flog(@"收到第一帧麦克风数据 frames=%d 路径=%@ 音色=%@ 降噪=%d/%d 音调=%.1f半音",
+            frames, viaRvc ? @"RVC(延迟约2.3s)" : @"WSOLA(延迟约40ms)",
+            _voice.length ? _voice : @"-", _nsOn, _nsLevel, _pitch);
+    if (viaRvc) {
+      // 通话里 2.3 秒延迟没法对话，提前喊一声，免得又被当成"卡顿"排查
+      rb_flog(@"警告：当前走端侧 RVC，单句需凑满一片(2.32s)才出音，实时通话建议用音高预设(WSOLA)");
+    }
     rb_log_footprint(@"首帧");
   }
 
@@ -460,16 +473,29 @@ static void rb_log_footprint(NSString *tag) {
     _in16[i] = (int16_t)(v * 32767.0f);
   }
 
+  CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
   int outFrames = rb_wsola_process(_shifter, _in16, frames, _out16);
+  double costMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+  _wsolaMsTotal += costMs;
+  _wsolaBlocks++;
+  if (costMs > _wsolaMaxMs) _wsolaMaxMs = costMs;
+  if (_wsolaBlocks % 300 == 0) {
+    // 300 块 × 10ms = 3 秒实时；平均耗时必须远小于 10ms，否则一定积压
+    rb_flog(@"WSOLA 路径 平均%.2fms 峰值%.2fms / 块(预算10ms) 降噪=%d/%d",
+            _wsolaMsTotal / 300.0, _wsolaMaxMs, _nsOn, _nsLevel);
+    _wsolaMsTotal = 0;
+    _wsolaBlocks = 0;
+    _wsolaMaxMs = 0;
+  }
   if (outFrames <= 0) return;
 
   NSData *payload = [NSData dataWithBytes:_out16
                                    length:(NSUInteger)outFrames * sizeof(int16_t)];
-  dispatch_async(dispatch_get_main_queue(), ^{
-    FlutterMethodChannel *ch = self->_channel;
-    if (ch) {
-      [ch invokeMethod:@"pcm" arguments:payload];
-    }
+  // 原来投到 main queue：界面一帧卡住（列表滚动、弹窗动画），PCM 就排队，
+  // 玩家听到的是越来越长的延迟。改到专用串行队列，音频链路和 UI 彻底解耦。
+  FlutterMethodChannel *ch = _channel;
+  dispatch_async(_pcmQueue, ^{
+    if (ch) [ch invokeMethod:@"pcm" arguments:payload];
   });
 }
 
@@ -583,11 +609,9 @@ static void rb_log_footprint(NSString *tag) {
       }
       NSData *payload = [NSData dataWithBytes:pcm
                                        length:(NSUInteger)take * sizeof(int16_t)];
-      dispatch_async(dispatch_get_main_queue(), ^{
-        FlutterMethodChannel *ch = self->_channel;
-        if (ch) {
-          [ch invokeMethod:@"pcm" arguments:payload];
-        }
+      FlutterMethodChannel *ch = _channel;
+      dispatch_async(_pcmQueue, ^{
+        if (ch) [ch invokeMethod:@"pcm" arguments:payload];
       });
       off += take;
     }

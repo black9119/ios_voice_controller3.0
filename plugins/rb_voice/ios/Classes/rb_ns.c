@@ -9,7 +9,9 @@
 //    这样人声再连续也抬不动地板
 // 4) 门限 = 地板 × 倍率（level 0/1/2 → 1.5/2.2/3.2），软拐点 + 帧内线性斜坡，
 //    30ms 帧率下不会出现“抽气”，也不会有台阶噪声
-// 5) 输出比输入晚一帧（20ms），对通话链路无所谓
+// 5) v2.3：改为零延迟。增益不来自“当前这帧”，而来自上一帧结束时的估计，
+//    直接乘在当前样本上，通话链路里不再白吃 20ms。
+//    噪声门本身是慢变量，增益晚一帧变化人耳听不出来。
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -37,9 +39,7 @@ struct rb_ns {
     double sumSq;
     float *acc;
 
-    float *outBuf;      // 正在吐出的那一帧（已算好增益）
-    int outPos;
-    int outValid;
+    // 当前帧使用的增益斜坡（上一帧结束时算好）
     double gFrom, gTo;
 
     double *hist;       // 帧 RMS 环形缓冲
@@ -48,7 +48,6 @@ struct rb_ns {
     double nf;
     double peak;
 
-    double gPrev;
     double thrK;
     double gMin;
 };
@@ -89,9 +88,8 @@ rb_ns *rb_ns_create(int sample_rate) {
     if (c->frameLen < 64) c->frameLen = 64;
 
     c->acc = (float *)calloc((size_t)c->frameLen, sizeof(float));
-    c->outBuf = (float *)calloc((size_t)c->frameLen, sizeof(float));
     c->hist = (double *)calloc(NS_HIST, sizeof(double));
-    if (!c->acc || !c->outBuf || !c->hist) {
+    if (!c->acc || !c->hist) {
         rb_ns_destroy(c);
         return NULL;
     }
@@ -99,11 +97,8 @@ rb_ns *rb_ns_create(int sample_rate) {
     hp_design(c, 100.0);
     c->accN = 0;
     c->sumSq = 0.0;
-    c->outPos = 0;
-    c->outValid = 0;
     c->gFrom = 1.0;
     c->gTo = 1.0;
-    c->gPrev = 1.0;
     c->histIdx = 0;
     c->histFill = 0;
     c->nf = 1e-5;
@@ -118,9 +113,8 @@ void rb_ns_set_enabled(rb_ns *c, int on) {
     if (c->on) {
         c->accN = 0;
         c->sumSq = 0.0;
-        c->outPos = 0;
-        c->outValid = 0;
-        c->gPrev = 1.0;
+        c->gFrom = 1.0;
+        c->gTo = 1.0;
         c->histFill = 0;
         c->nf = 1e-5;
         c->peak = 1e-3;
@@ -140,16 +134,14 @@ void rb_ns_reset(rb_ns *c) {
     c->hp_x1 = c->hp_x2 = c->hp_y1 = c->hp_y2 = 0.0;
     c->accN = 0;
     c->sumSq = 0.0;
-    c->outPos = 0;
-    c->outValid = 0;
-    c->gFrom = c->gTo = c->gPrev = 1.0;
+    c->gFrom = c->gTo = 1.0;
     c->histIdx = 0;
     c->histFill = 0;
     c->nf = 1e-5;
     c->peak = 1e-3;
 }
 
-// 每完成一帧：估地板、算增益、把这一帧挂到输出
+// 每完成一帧：估地板、算下一帧要用的增益
 static void close_frame(rb_ns *c) {
     double rms = sqrt(c->sumSq / (double)c->frameLen);
     c->sumSq = 0.0;
@@ -180,18 +172,16 @@ static void close_frame(rb_ns *c) {
 
     if (!c->on) target = 1.0;
 
-    c->gFrom = c->gPrev;
+    // 下一帧从这一帧的增益过渡过去
+    c->gFrom = c->gTo;
     c->gTo = target;
-    c->gPrev = target;
-
-    // 这一帧作为输出内容（原样，增益在吐出时按斜坡乘）
-    memcpy(c->outBuf, c->acc, (size_t)c->frameLen * sizeof(float));
-    c->outPos = 0;
-    c->outValid = 1;
 }
 
 int rb_ns_process(rb_ns *c, const float *in, float *out, int frames) {
     if (!c || !in || !out || frames <= 0) return 0;
+
+    double gStep = (c->gTo - c->gFrom) / (double)c->frameLen;
+    double g = c->gFrom;
 
     for (int i = 0; i < frames; i++) {
         // 1) 高通
@@ -203,29 +193,23 @@ int rb_ns_process(rb_ns *c, const float *in, float *out, int frames) {
         c->hp_y2 = c->hp_y1;
         c->hp_y1 = y;
 
-        // 2) 当前要吐的一帧（比输入晚一帧）
-        double g = 1.0, v = 0.0;
-        if (c->outValid) {
-            v = (double)c->outBuf[c->outPos];
-            double t = (double)(c->outPos + 1) / (double)c->frameLen;
-            g = c->gFrom + (c->gTo - c->gFrom) * t;
-            if (g < 0.0) g = 0.0;
-            if (g > 1.0) g = 1.0;
-            c->outPos++;
-            if (c->outPos >= c->frameLen) {
-                c->outPos = 0;
-                c->outValid = 0;
-            }
-        }
-        double vv = v * g;
+        // 2) 用上一帧定下的斜坡乘当前样本（零延迟）
+        double gg = g < 0.0 ? 0.0 : (g > 1.0 ? 1.0 : g);
+        double vv = y * gg;
         if (vv > 0.999) vv = 0.999;
         if (vv < -0.999) vv = -0.999;
         out[i] = (float)vv;
 
-        // 3) 攒帧
+        // 3) 攒帧，帧末更新增益
         c->acc[c->accN++] = (float)y;
         c->sumSq += y * y;
-        if (c->accN >= c->frameLen) close_frame(c);
+        if (c->accN >= c->frameLen) {
+            close_frame(c);
+            g = c->gFrom;
+            gStep = (c->gTo - c->gFrom) / (double)c->frameLen;
+        } else {
+            g += gStep;
+        }
     }
     return frames;
 }
@@ -233,7 +217,6 @@ int rb_ns_process(rb_ns *c, const float *in, float *out, int frames) {
 void rb_ns_destroy(rb_ns *c) {
     if (!c) return;
     free(c->acc);
-    free(c->outBuf);
     free(c->hist);
     free(c);
 }
