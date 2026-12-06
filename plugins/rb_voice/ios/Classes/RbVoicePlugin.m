@@ -13,6 +13,9 @@
 
 #define RB_FRAME_OUT 960 // 20ms @48k，Zego 自定义采集的标准帧长
 #define RB_WORK_CHUNK 4800
+/// LLVC 预灌水位：120ms @48k。推理偶尔慢一块时先吃这点缓冲，不至于立刻断音。
+/// 代价是通话总延迟多 120ms，换来的是"不碎"，这笔账在通话里划算。
+#define RB_LLVC_PRIME 5760
 
 // ---------------- 落盘日志（闪退后还能捞回来） ----------------
 // 真机闪退时 syslog 常常来不及抓，所以同时写一份到沙盒
@@ -103,6 +106,8 @@ static void rb_log_footprint(NSString *tag) {
   // ---- LLVC 端侧变声（音色 id 以 ll_ 开头时走这条，26ms 一块、约 35ms 延迟）----
   rb_llvc *_llvc;
   BOOL _llvcReady;
+  /// 预灌完成标记：没攒够缓冲前只喂不吃，避免一上来就断
+  BOOL _llvcPrimed;
   NSString *_voice;
   NSString *_modelsDir;
   dispatch_queue_t _rvcQueue;
@@ -294,6 +299,7 @@ static void rb_log_footprint(NSString *tag) {
     _llvc = NULL;
     _rvcReady = NO;
     _llvcReady = NO;
+    _llvcPrimed = NO;
     if (oldRvc) rb_rvc_destroy(oldRvc);
     if (oldLlvc) rb_llvc_destroy(oldLlvc);
     _voice = [v copy];
@@ -313,6 +319,7 @@ static void rb_log_footprint(NSString *tag) {
       rb_flog(@"开始装载 LLVC 音色 %@ ← %@", _voice, path.lastPathComponent);
       _llvc = rb_llvc_create(path.UTF8String);
       _llvcReady = (_llvc && rb_llvc_is_ready(_llvc)) ? YES : NO;
+      _llvcPrimed = NO;
       rb_log_footprint([NSString stringWithFormat:@"装载LLVC %@ 后", v]);
       rb_flog(@"LLVC 音色 %@ 装载结果=%d", _voice, (int)_llvcReady);
       return;
@@ -417,7 +424,14 @@ static void rb_log_footprint(NSString *tag) {
     NSError *vpErr = nil;
     rb_flog(@"开始启用 VPIO");
     if ([input setVoiceProcessingEnabled:YES error:&vpErr]) {
-      rb_flog(@"VPIO 已启用（系统 AEC/AGC/NS）");
+      // AGC 必须关：系统自动增益会按环境噪声不停抬/压电平，模型的输入动态
+      // 每句话都不一样，出来的音色跟着漂，听着就"假"。关掉只留 AEC。
+      if ([input respondsToSelector:@selector(setVoiceProcessingAGCEnabled:)]) {
+        [input setVoiceProcessingAGCEnabled:NO];
+        rb_flog(@"VPIO 已启用（AEC 保留，AGC 已关闭）");
+      } else {
+        rb_flog(@"VPIO 已启用（系统 AEC/AGC/NS，当前系统不支持单独关 AGC）");
+      }
     } else if (vpErr) {
       rb_flog(@"VPIO 启用失败: %@", vpErr.localizedDescription);
     } else {
@@ -512,9 +526,12 @@ static void rb_log_footprint(NSString *tag) {
     rb_log_footprint(@"首帧");
   }
 
-  // 降噪在源头做：WSOLA 升调会把底噪一起抬上去，RVC 也一样
+  // 降噪在源头做：WSOLA 升调会把底噪一起抬上去，RVC 也一样。
+  // 但 LLVC 不走这条：模型吃的是干净语料，前面再削一遍谱包络，
+  // 气息和泛音没了，出来就是"闷、糊、像变声器"。降噪只留给老链路。
+  BOOL llvcOn = (_llvcReady && _llvc);
   const float *proc = src;
-  if (_ns && _nsBuf) {
+  if (_ns && _nsBuf && !llvcOn) {
     rb_ns_process(_ns, src, _nsBuf, frames);
     proc = _nsBuf;
   }
@@ -667,7 +684,18 @@ static void rb_log_footprint(NSString *tag) {
           _rvcFlush++;
           outN = 0;
         } else if (_llvcReady && _llvc) {
-          outN = rb_llvc_process(_llvc, n > 0 ? in : NULL, n, out, RB_WORK_CHUNK * 2);
+          if (!_llvcPrimed) {
+            // 先只喂不取，把环形缓冲攒到 RB_LLVC_PRIME 再开始出声
+            if (n > 0) rb_llvc_process(_llvc, in, n, NULL, 0);
+            int buf = rb_llvc_pending(_llvc);
+            if (buf >= RB_LLVC_PRIME) {
+              _llvcPrimed = YES;
+              rb_flog(@"LLVC 预灌完成 缓冲=%d（%.0fms）", buf, buf / 48.0);
+            }
+            outN = 0;
+          } else {
+            outN = rb_llvc_process(_llvc, n > 0 ? in : NULL, n, out, RB_WORK_CHUNK * 2);
+          }
         } else if (_rvcReady && _rvc) {
           outN = rb_rvc_process(_rvc, n > 0 ? in : NULL, n, out, RB_WORK_CHUNK * 2);
         }
@@ -742,6 +770,7 @@ static void rb_log_footprint(NSString *tag) {
       rb_llvc *oldL = _llvc;
       _llvc = NULL;
       _llvcReady = NO;
+      _llvcPrimed = NO;
       if (oldL) rb_llvc_destroy(oldL);
     }
   }

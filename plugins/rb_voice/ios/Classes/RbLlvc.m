@@ -199,8 +199,18 @@ static void emit_chunk(rb_llvc *c) {
       c->dl2[c->dl2w] = (j == 0) ? c->chunkOut[i] : 0.0f;
       c->dl2w = (c->dl2w + 1) % RES_TAPS;
       float v = res_dot(c->dl2, c->dl2w) * 3.0f * c->gain;
-      if (v > 0.98f) v = 0.98f;
-      if (v < -0.98f) v = -0.98f;
+      // 软限幅：原来直接切在 0.98，响一点的音节就是硬削波，听着"劈、刺"，
+      // 也是"像变声器"的元凶之一。这里过 0.80 之后走 tanh 拐点，圆着压下来。
+      {
+        const float knee = 0.80f, top = 0.98f;
+        float av = fabsf(v);
+        if (av > knee) {
+          float over = (av - knee) / (top - knee);
+          if (over > 1.0f) over = 1.0f;
+          av = knee + (top - knee) * tanhf(over);
+        }
+        v = (v < 0.0f) ? -av : av;
+      }
       ring_push(c, v);
     }
   }
@@ -257,7 +267,7 @@ rb_llvc *rb_llvc_create(const char *modelPath) {
   if (!c->ort) return c;
   if (c->ort->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "rb_llvc", &c->env) != NULL) return c;
   if (c->ort->CreateSessionOptions(&c->so) != NULL) return c;
-  c->ort->SetIntraOpNumThreads(c->so, 2);
+  c->ort->SetIntraOpNumThreads(c->so, 4);
   c->ort->SetSessionGraphOptimizationLevel(c->so, ORT_ENABLE_ALL);
   if (c->ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &c->mem) != NULL) return c;
 
@@ -308,8 +318,10 @@ void rb_llvc_reset(rb_llvc *ctx) {
 }
 
 int rb_llvc_process(rb_llvc *ctx, const float *in48, int frames, float *out48, int outCap) {
-  if (!ctx || !ctx->ready || !out48 || outCap <= 0) return 0;
+  if (!ctx || !ctx->ready) return 0;
   if (frames > 0 && !in48) return 0;
+  // out48 为空 / outCap<=0 = 只喂不取，用来预灌缓冲深度
+  if (frames <= 0 && (!out48 || outCap <= 0)) return 0;
 
   if (frames > 0) {
     for (int i = 0; i < frames; i++) {
@@ -330,6 +342,8 @@ int rb_llvc_process(rb_llvc *ctx, const float *in48, int frames, float *out48, i
       }
     }
   }
+
+  if (!out48 || outCap <= 0) return 0; // 只喂不取
 
   int avail = ctx->ringW - ctx->ringR;
   int m = avail < outCap ? avail : outCap;
