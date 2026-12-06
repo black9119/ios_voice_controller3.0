@@ -215,6 +215,8 @@ class Globals {
   /// 当前音色 id，空字符串 = 不启用 RVC（走 WSOLA 变调）
   static String voiceModel = '';
   static const String _kVoiceModel = 'voice_model';
+  /// 一次性迁移标记：老版本默认音色是 RVC 大模型，在 3GB 机型上装不进内存
+  static const String _kLlvcMigrated = 'llvc_migrated_v1';
 
   // ======== LLVC 音色（id 以 ll_ 开头，走 26ms 一块的神经变声） ========
   /// 模型文件：assets/llvc/llvc_<id>_16k.onnx（打进包），
@@ -263,6 +265,18 @@ class Globals {
     voiceModel = prefs.getString(_kVoiceModel) ?? '';
     // 变声预设 / 我的基频 / 微调 / 降噪
     presetId = prefs.getString(_kPresetId) ?? 'off';
+    // 一次性迁移到 LLVC。老版本默认音色是 RVC（hub.onnx 378MB + gen 116MB），
+    // 在 iPhone XR 这种 3GB 机型上装载完 footprint 顶到 1.5GB 以上，被系统
+    // jetsam 直接杀掉——表现就是未接听闪退、白屏。只迁一次，之后用户自己
+    // 选回 RVC 也允许，原生侧有内存闸门兜底。
+    final bool llvcMigrated = prefs.getBool(_kLlvcMigrated) ?? false;
+    if (!llvcMigrated && !isLlvc(voiceModel)) {
+      voiceModel = llvcVoiceModels.first[0];
+      presetId = 'off'; // LLVC 自带目标基频，别再叠加 WSOLA 变调
+      await prefs.setString(_kVoiceModel, voiceModel);
+      await prefs.setString(_kPresetId, presetId);
+      await prefs.setBool(_kLlvcMigrated, true);
+    }
     final double? base = prefs.getDouble(_kMyBase);
     myBaseHz = (base != null && base >= 60 && base <= 400) ? base : 125.0;
     presetOffset =

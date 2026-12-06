@@ -63,14 +63,22 @@ static void rb_uncaught_handler(NSException *e) {
   rb_flog(@"!!! 堆栈 %@", e.callStackSymbols);
 }
 
-/// 打内存占用，用来判断是不是被系统 jetsam 杀掉（iPhone XR 只有 3GB）
-static void rb_log_footprint(NSString *tag) {
+/// 当前进程的物理内存占用（MB）。iPhone XR 这类 3GB 机型的进程上限约 1.4GB。
+static double rb_footprint_mb(void) {
   struct task_vm_info vm;
   mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
-  if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &cnt) == KERN_SUCCESS) {
-    rb_flog(@"内存%@ footprint=%.0fMB（iPhone XR 可用上限约 1.4GB）",
-            tag, (double)vm.phys_footprint / 1048576.0);
-  }
+  if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &cnt) == KERN_SUCCESS)
+    return (double)vm.phys_footprint / 1048576.0;
+  return 0.0;
+}
+
+/// 端侧 RVC 装载后的内存闸门。留 500MB 给 Zego 推流、VPIO、界面和 Flutter，
+/// 剩下的才是模型的预算；超过就不再抱着它，宁可回退 WSOLA。
+#define RB_MEM_GUARD_MB 900.0
+
+/// 打内存占用，用来判断是不是被系统 jetsam 杀掉（iPhone XR 只有 3GB）
+static void rb_log_footprint(NSString *tag) {
+  rb_flog(@"内存%@ footprint=%.0fMB（iPhone XR 可用上限约 1.4GB）", tag, rb_footprint_mb());
 }
 
 @implementation RbVoicePlugin {
@@ -319,6 +327,21 @@ static void rb_log_footprint(NSString *tag) {
     _rvcReady = (_rvc && rb_rvc_is_ready(_rvc)) ? YES : NO;
     rb_log_footprint([NSString stringWithFormat:@"装载%@后", v]);
     rb_flog(@"音色 %@ 装载结果=%d", _voice, (int)_rvcReady);
+    // 内存闸门：RVC 的 hub(378MB)+gen(116MB) 在 3GB 机型上装完 footprint 会顶到
+    // 1.3~1.6GB，而进程上限约 1.4GB，接听时 Zego 再要几百 MB 就直接被 jetsam 杀。
+    // 宁可退化成 WSOLA（只是不像真人），也不能让整通电话把 App 带走。
+    if (_rvcReady) {
+      double mb = rb_footprint_mb();
+      if (mb > RB_MEM_GUARD_MB) {
+        rb_flog(@"内存闸门触发：%@ 装载后 footprint=%.0fMB > %.0fMB，卸载回退 WSOLA",
+                v, mb, (double)RB_MEM_GUARD_MB);
+        rb_rvc *big = _rvc;
+        _rvc = NULL;
+        _rvcReady = NO;
+        if (big) rb_rvc_destroy(big);
+        return;
+      }
+    }
   }
 }
 
