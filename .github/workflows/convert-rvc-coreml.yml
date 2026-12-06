@@ -1,0 +1,73 @@
+name: Convert RVC to CoreML
+
+# 在 macOS runner 上把 pth 转成 Core ML：
+#   - Linux / Windows 上 coremltools 保存 mlpackage 会报 BlobWriter not loaded
+#   - 这里没有用户数据，模型权重走 GitHub Release 资产（tag: rvc-assets-v1）
+on:
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "要转换的模型目录名（空格分隔，例如 05_男声01号 12_石榴）"
+        required: true
+        default: "05_男声01号"
+      preview:
+        description: "是否生成试听 wav（true/false）"
+        required: false
+        default: "true"
+
+jobs:
+  convert:
+    runs-on: macos-15
+    timeout-minutes: 300
+    env:
+      ASSET_BASE: https://github.com/black9119/phone_controller2.0/releases/download/rvc-assets-v1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r tools/rvc_convert/requirements.txt
+
+      - name: Download ContentVec
+        run: |
+          mkdir -p tools/rvc_convert/contentvec
+          curl -L --retry 5 --retry-delay 5 -o tools/rvc_convert/contentvec/model.safetensors \
+            "$ASSET_BASE/hubert_model.safetensors"
+          ls -lh tools/rvc_convert/contentvec/
+
+      - name: Convert models
+        run: |
+          set -e
+          mkdir -p out
+          for m in ${{ github.event.inputs.models }}; do
+            echo "== $m =="
+            mkdir -p "pth/$m"
+            id="${m%%_*}"; curl -L --retry 5 --retry-delay 5 -o "pth/$m/model.pth" "$ASSET_BASE/pth_$id.pth"
+            if [ "${{ github.event.inputs.preview }}" = "true" ]; then
+              python tools/rvc_convert/convert_coreml.py \
+                --model "pth/$m/model.pth" --out-dir out --name "$m" \
+                --src tools/rvc_convert/sample/src_male.wav
+            else
+              python tools/rvc_convert/convert_coreml.py \
+                --model "pth/$m/model.pth" --out-dir out --name "$m" --skip-preview
+            fi
+            xcrun coremlcompiler compile "out/$m.mlpackage" out
+            du -sh "out/$m.mlmodelc"
+          done
+          ls -lh out
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rvc-coreml
+          path: |
+            out/*.mlpackage
+            out/*.mlmodelc
+            out/*_preview.wav
+          if-no-files-found: error
