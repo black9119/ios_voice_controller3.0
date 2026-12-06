@@ -1,0 +1,369 @@
+#import "RbLlvc.h"
+
+#import <Foundation/Foundation.h>
+
+#if __has_include(<onnxruntime_c_api.h>)
+#import <onnxruntime_c_api.h>
+#elif __has_include("onnxruntime_c_api.h")
+#import "onnxruntime_c_api.h"
+#else
+#import <onnxruntime/onnxruntime_c_api.h>
+#endif
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+/// 说明
+/// ---------------------------------------------------------------
+/// LLVC（Low-Latency Low-Resource Voice Conversion）端侧实时变声。
+/// 模型在云电脑上用 PyTorch 导出为带显式状态的 ONNX：
+///
+///   in : input_chunk[416]       26ms @16k 的一块新音频
+///        enc_buf    [1,512,510]  编码器缓存卷积状态
+///        dec_buf    [1,2,13,256] 解码器卷积状态
+///        out_buf    [1,512,4]    输出端缓存
+///        convnet_pre_ctx [1,1,24] 前置卷积网状态
+///        prev_front_ctx  [32]    上一块末尾 2L=32 样本，作为当前块的左上下文
+///   out: output[416] + 五个 next_* 状态
+///
+/// 状态往返全在 C 侧做，会话只建一次。实测（云 CPU）单块 7.3ms，
+/// RTF 0.28，端到端 35ms；模型 13MB。
+/// ---------------------------------------------------------------
+
+#define LL_CHUNK 416
+#define LL_FRONT 32
+#define LL_ENC_N (512 * 510)
+#define LL_DEC_N (2 * 13 * 256)
+#define LL_OUTB_N (512 * 4)
+#define LL_CTX_N 24
+#define LL_RING 96000 // 2 秒 @48k
+
+#define RES_TAPS 48
+#define RES_FC 0.15f // 7.2kHz / 48kHz：正好卡在 16k 的奈奎斯特之下
+
+typedef struct rb_llvc {
+  const OrtApi *ort;
+  OrtEnv *env;
+  OrtSession *sess;
+  OrtSessionOptions *so;
+  OrtMemoryInfo *mem;
+  const char *inNames[6];
+  const char *outNames[6];
+
+  float *chunkIn;
+  float *chunkOut;
+  float *enc, *dec, *ob, *ctx, *front;
+  float *nenc, *ndec, *nob, *nctx, *nfront;
+
+  // 48k → 16k
+  float dl[RES_TAPS];
+  int dlw;
+  int decPhase;
+  // 16k 累积
+  float b16[LL_CHUNK * 4];
+  int b16N;
+  // 16k → 48k
+  float dl2[RES_TAPS];
+  int dl2w;
+  // 输出环
+  float *ring;
+  int ringW;
+  int ringR;
+  float gain;
+  int ready;
+} rb_llvc;
+
+// ---------------- 重采样滤波器 ----------------
+
+static float g_resH[RES_TAPS];
+static int g_resHInit = 0;
+
+static void res_init(void) {
+  if (g_resHInit) return;
+  g_resHInit = 1;
+  const int M = (RES_TAPS - 1) / 2;
+  const double twopi = 6.283185307179586;
+  double sum = 0.0;
+  for (int k = 0; k < RES_TAPS; k++) {
+    double x = (double)(k - M);
+    double s;
+    if (fabs(x) < 1e-9) {
+      s = 2.0 * RES_FC;
+    } else {
+      s = sin(twopi * RES_FC * x) / (M_PI * x);
+    }
+    // Blackman 窗，压住阻带泄漏
+    double w = 0.42 - 0.5 * cos(twopi * (double)k / (double)(RES_TAPS - 1)) +
+               0.08 * cos(2.0 * twopi * (double)k / (double)(RES_TAPS - 1));
+    g_resH[k] = (float)(s * w);
+    sum += g_resH[k];
+  }
+  if (sum != 0.0) {
+    for (int k = 0; k < RES_TAPS; k++) g_resH[k] = (float)(g_resH[k] / sum);
+  }
+}
+
+/// 环形延迟线求卷积：dl 里 dlw 是下一个写入位置
+static inline float res_dot(const float *dl, int dlw) {
+  float a = 0.0f;
+  int idx = (dlw == 0) ? (RES_TAPS - 1) : (dlw - 1);
+  for (int k = 0; k < RES_TAPS; k++) {
+    a += g_resH[k] * dl[idx];
+    idx = (idx == 0) ? (RES_TAPS - 1) : (idx - 1);
+  }
+  return a;
+}
+
+// ---------------- 环形输出缓冲 ----------------
+
+static void ring_push(rb_llvc *c, float v) {
+  if (c->ringW - c->ringR >= LL_RING) c->ringR++; // 满了丢最旧，绝不无限涨
+  c->ring[c->ringW % LL_RING] = v;
+  c->ringW++;
+}
+
+// ---------------- 单块推理 ----------------
+
+static int ll_run(rb_llvc *c) {
+  OrtValue *in[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+  OrtValue *out[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+  int64_t dChunk[1] = {LL_CHUNK};
+  int64_t dFront[1] = {LL_FRONT};
+  int64_t dEnc[3] = {1, 512, 510};
+  int64_t dDec[4] = {1, 2, 13, 256};
+  int64_t dOb[3] = {1, 512, 4};
+  int64_t dCtx[3] = {1, 1, 24};
+  OrtStatus *e = NULL;
+  int ok = 0;
+
+  e = c->ort->CreateTensorWithDataAsOrtValue(c->mem, c->chunkIn, LL_CHUNK * sizeof(float), dChunk, 1,
+                                             ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in[0]);
+  if (!e) e = c->ort->CreateTensorWithDataAsOrtValue(c->mem, c->enc, LL_ENC_N * sizeof(float), dEnc, 3,
+                                                     ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in[1]);
+  if (!e) e = c->ort->CreateTensorWithDataAsOrtValue(c->mem, c->dec, LL_DEC_N * sizeof(float), dDec, 4,
+                                                     ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in[2]);
+  if (!e) e = c->ort->CreateTensorWithDataAsOrtValue(c->mem, c->ob, LL_OUTB_N * sizeof(float), dOb, 3,
+                                                     ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in[3]);
+  if (!e) e = c->ort->CreateTensorWithDataAsOrtValue(c->mem, c->ctx, LL_CTX_N * sizeof(float), dCtx, 3,
+                                                     ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in[4]);
+  if (!e) e = c->ort->CreateTensorWithDataAsOrtValue(c->mem, c->front, LL_FRONT * sizeof(float), dFront, 1,
+                                                     ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in[5]);
+  if (e) {
+    c->ort->ReleaseStatus(e);
+    goto done;
+  }
+
+  e = c->ort->Run(c->sess, NULL, (const char *const *)c->inNames, (const OrtValue *const *)in, 6,
+                  (const char *const *)c->outNames, 6, out);
+  if (e) {
+    c->ort->ReleaseStatus(e);
+    goto done;
+  }
+
+  {
+    float *p = NULL;
+    if (c->ort->GetTensorMutableData(out[0], (void **)&p) != NULL) goto done;
+    memcpy(c->chunkOut, p, LL_CHUNK * sizeof(float));
+    if (c->ort->GetTensorMutableData(out[1], (void **)&p) != NULL) goto done;
+    memcpy(c->nenc, p, LL_ENC_N * sizeof(float));
+    if (c->ort->GetTensorMutableData(out[2], (void **)&p) != NULL) goto done;
+    memcpy(c->ndec, p, LL_DEC_N * sizeof(float));
+    if (c->ort->GetTensorMutableData(out[3], (void **)&p) != NULL) goto done;
+    memcpy(c->nob, p, LL_OUTB_N * sizeof(float));
+    if (c->ort->GetTensorMutableData(out[4], (void **)&p) != NULL) goto done;
+    memcpy(c->nctx, p, LL_CTX_N * sizeof(float));
+    if (c->ort->GetTensorMutableData(out[5], (void **)&p) != NULL) goto done;
+    memcpy(c->nfront, p, LL_FRONT * sizeof(float));
+  }
+
+  memcpy(c->enc, c->nenc, LL_ENC_N * sizeof(float));
+  memcpy(c->dec, c->ndec, LL_DEC_N * sizeof(float));
+  memcpy(c->ob, c->nob, LL_OUTB_N * sizeof(float));
+  memcpy(c->ctx, c->nctx, LL_CTX_N * sizeof(float));
+  memcpy(c->front, c->nfront, LL_FRONT * sizeof(float));
+  ok = 1;
+
+done:
+  for (int i = 0; i < 6; i++) {
+    if (in[i]) c->ort->ReleaseValue(in[i]);
+    if (out[i]) c->ort->ReleaseValue(out[i]);
+  }
+  return ok;
+}
+
+/// 把一块 16k 结果升采样到 48k 并推进环形缓冲
+static void emit_chunk(rb_llvc *c) {
+  for (int i = 0; i < LL_CHUNK; i++) {
+    for (int j = 0; j < 3; j++) {
+      c->dl2[c->dl2w] = (j == 0) ? c->chunkOut[i] : 0.0f;
+      c->dl2w = (c->dl2w + 1) % RES_TAPS;
+      float v = res_dot(c->dl2, c->dl2w) * 3.0f * c->gain;
+      if (v > 0.98f) v = 0.98f;
+      if (v < -0.98f) v = -0.98f;
+      ring_push(c, v);
+    }
+  }
+}
+
+// ---------------- 对外接口 ----------------
+
+int rb_llvc_platform_supported(void) { return 1; }
+
+int rb_llvc_is_ready(rb_llvc *ctx) { return ctx ? ctx->ready : 0; }
+
+void rb_llvc_set_gain(rb_llvc *ctx, float gain) {
+  if (ctx && gain > 0.1f && gain < 4.0f) ctx->gain = gain;
+}
+
+rb_llvc *rb_llvc_create(const char *modelPath) {
+  res_init();
+  rb_llvc *c = (rb_llvc *)calloc(1, sizeof(rb_llvc));
+  if (!c) return NULL;
+  c->gain = 1.30f;
+  c->ring = (float *)calloc(LL_RING, sizeof(float));
+  c->chunkIn = (float *)calloc(LL_CHUNK, sizeof(float));
+  c->chunkOut = (float *)calloc(LL_CHUNK, sizeof(float));
+  c->enc = (float *)calloc(LL_ENC_N, sizeof(float));
+  c->dec = (float *)calloc(LL_DEC_N, sizeof(float));
+  c->ob = (float *)calloc(LL_OUTB_N, sizeof(float));
+  c->ctx = (float *)calloc(LL_CTX_N, sizeof(float));
+  c->front = (float *)calloc(LL_FRONT, sizeof(float));
+  c->nenc = (float *)calloc(LL_ENC_N, sizeof(float));
+  c->ndec = (float *)calloc(LL_DEC_N, sizeof(float));
+  c->nob = (float *)calloc(LL_OUTB_N, sizeof(float));
+  c->nctx = (float *)calloc(LL_CTX_N, sizeof(float));
+  c->nfront = (float *)calloc(LL_FRONT, sizeof(float));
+  if (!c->ring || !c->chunkIn || !c->chunkOut || !c->enc || !c->dec || !c->ob || !c->ctx ||
+      !c->front || !c->nenc || !c->ndec || !c->nob || !c->nctx || !c->nfront) {
+    return c; // ready 仍为 0，上层回退 WSOLA
+  }
+  if (!modelPath) return c;
+
+  c->inNames[0] = "input_chunk";
+  c->inNames[1] = "enc_buf";
+  c->inNames[2] = "dec_buf";
+  c->inNames[3] = "out_buf";
+  c->inNames[4] = "convnet_pre_ctx";
+  c->inNames[5] = "prev_front_ctx";
+  c->outNames[0] = "output";
+  c->outNames[1] = "next_enc_buf";
+  c->outNames[2] = "next_dec_buf";
+  c->outNames[3] = "next_out_buf";
+  c->outNames[4] = "next_convnet_pre_ctx";
+  c->outNames[5] = "next_prev_front_ctx";
+
+  c->ort = OrtGetApiBase()->GetApi(ORT_API_VERSION);
+  if (!c->ort) return c;
+  if (c->ort->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "rb_llvc", &c->env) != NULL) return c;
+  if (c->ort->CreateSessionOptions(&c->so) != NULL) return c;
+  c->ort->SetIntraOpNumThreads(c->so, 2);
+  c->ort->SetSessionGraphOptimizationLevel(c->so, ORT_ENABLE_ALL);
+  if (c->ort->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &c->mem) != NULL) return c;
+
+  if (c->ort->CreateSession(c->env, [NSString stringWithUTF8String:modelPath].UTF8String, c->so,
+                            &c->sess) != NULL) {
+    return c;
+  }
+
+  // 冒烟推理一次：既校验模型签名对不对，也把 ORT 的图优化/内存池预热掉，
+  // 免得第一块在音频线程上现编译卡一下（那就是一次可听的爆音）。
+  if (ll_run(c)) {
+    rb_llvc_reset(c);
+    c->ready = 1;
+  }
+  return c;
+}
+
+int rb_llvc_pending(rb_llvc *ctx) { return ctx ? (ctx->ringW - ctx->ringR) : 0; }
+
+int rb_llvc_partial(rb_llvc *ctx) { return ctx ? ctx->b16N : 0; }
+
+int rb_llvc_flush(rb_llvc *ctx) {
+  if (!ctx || !ctx->ready || ctx->b16N <= 0) return 0;
+  if (ctx->b16N < LL_CHUNK) memset(ctx->b16 + ctx->b16N, 0, (size_t)(LL_CHUNK - ctx->b16N) * sizeof(float));
+  memcpy(ctx->chunkIn, ctx->b16, LL_CHUNK * sizeof(float));
+  ctx->b16N = 0;
+  if (!ll_run(ctx)) return 0;
+  emit_chunk(ctx);
+  return 1;
+}
+
+void rb_llvc_reset(rb_llvc *ctx) {
+  if (!ctx) return;
+  ctx->b16N = 0;
+  ctx->dlw = 0;
+  ctx->decPhase = 0;
+  ctx->dl2w = 0;
+  ctx->ringW = 0;
+  ctx->ringR = 0;
+  memset(ctx->dl, 0, sizeof(ctx->dl));
+  memset(ctx->dl2, 0, sizeof(ctx->dl2));
+  memset(ctx->b16, 0, sizeof(ctx->b16));
+  if (ctx->enc) memset(ctx->enc, 0, (size_t)LL_ENC_N * sizeof(float));
+  if (ctx->dec) memset(ctx->dec, 0, (size_t)LL_DEC_N * sizeof(float));
+  if (ctx->ob) memset(ctx->ob, 0, (size_t)LL_OUTB_N * sizeof(float));
+  if (ctx->ctx) memset(ctx->ctx, 0, (size_t)LL_CTX_N * sizeof(float));
+  if (ctx->front) memset(ctx->front, 0, (size_t)LL_FRONT * sizeof(float));
+}
+
+int rb_llvc_process(rb_llvc *ctx, const float *in48, int frames, float *out48, int outCap) {
+  if (!ctx || !ctx->ready || !out48 || outCap <= 0) return 0;
+  if (frames > 0 && !in48) return 0;
+
+  if (frames > 0) {
+    for (int i = 0; i < frames; i++) {
+      // 48k → 16k：先过低通延迟线，每 3 个取 1 个
+      ctx->dl[ctx->dlw] = in48[i];
+      ctx->dlw = (ctx->dlw + 1) % RES_TAPS;
+      if (++ctx->decPhase >= 3) {
+        ctx->decPhase = 0;
+        float s = res_dot(ctx->dl, ctx->dlw);
+        ctx->b16[ctx->b16N++] = s;
+        if (ctx->b16N >= LL_CHUNK) {
+          memcpy(ctx->chunkIn, ctx->b16, LL_CHUNK * sizeof(float));
+          int keep = ctx->b16N - LL_CHUNK;
+          if (keep > 0) memmove(ctx->b16, ctx->b16 + LL_CHUNK, (size_t)keep * sizeof(float));
+          ctx->b16N = keep;
+          if (ll_run(ctx)) emit_chunk(ctx);
+        }
+      }
+    }
+  }
+
+  int avail = ctx->ringW - ctx->ringR;
+  int m = avail < outCap ? avail : outCap;
+  for (int i = 0; i < m; i++) {
+    out48[i] = ctx->ring[ctx->ringR % LL_RING];
+    ctx->ringR++;
+  }
+  if (ctx->ringW == ctx->ringR) {
+    ctx->ringW = 0;
+    ctx->ringR = 0;
+  }
+  return m;
+}
+
+void rb_llvc_destroy(rb_llvc *ctx) {
+  if (!ctx) return;
+  if (ctx->ort) {
+    if (ctx->sess) ctx->ort->ReleaseSession(ctx->sess);
+    if (ctx->mem) ctx->ort->ReleaseMemoryInfo(ctx->mem);
+    if (ctx->so) ctx->ort->ReleaseSessionOptions(ctx->so);
+    if (ctx->env) ctx->ort->ReleaseEnv(ctx->env);
+  }
+  free(ctx->ring);
+  free(ctx->chunkIn);
+  free(ctx->chunkOut);
+  free(ctx->enc);
+  free(ctx->dec);
+  free(ctx->ob);
+  free(ctx->ctx);
+  free(ctx->front);
+  free(ctx->nenc);
+  free(ctx->ndec);
+  free(ctx->nob);
+  free(ctx->nctx);
+  free(ctx->nfront);
+  free(ctx);
+}

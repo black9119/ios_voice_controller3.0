@@ -1,0 +1,62 @@
+#ifndef rb_llvc_h
+#define rb_llvc_h
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/// LLVC 端侧实时变声（ONNX Runtime，iOS 18）。
+///
+/// 接口刻意与 rb_rvc_* 保持同一语义，这样 RbVoicePlugin 的
+/// 工作线程可以直接按指针二选一，不用写两套调度。
+///
+/// 与 RVC 的关键差别（也是换它的原因）：
+///   - 模型 13MB / 3.26M 参数，RVC 是 230MB 级
+///   - 一块 26ms（416 样本 @16k）就出音，端到端约 35ms
+///     RVC 要凑满 2.32 秒才出音，通话里根本没法用
+typedef struct rb_llvc rb_llvc;
+
+/// 平台是否支持（本实现恒为 1，能否真跑取决于模型是否装载成功）
+int rb_llvc_platform_supported(void);
+
+/// 是否已成功装载（内部做过一次冒烟推理，失败则为 0，上层回退 WSOLA）
+int rb_llvc_is_ready(rb_llvc *ctx);
+
+/// 创建并装载。modelPath 为模型绝对路径（.onnx）。
+/// 输入输出签名固定为：
+///   in : input_chunk[416] enc_buf[1,512,510] dec_buf[1,2,13,256]
+///        out_buf[1,512,4] convnet_pre_ctx[1,1,24] prev_front_ctx[32]
+///   out: output[416] next_enc_buf next_dec_buf next_out_buf
+///        next_convnet_pre_ctx next_prev_front_ctx
+rb_llvc *rb_llvc_create(const char *modelPath);
+
+/// 输入 48k 单声道 float，输出 48k 单声道 float，返回写出样本数。
+/// 内部：48k→16k 抽取 3 → 攒够 416 样本跑一块 → 16k→48k 插 3 → 环形缓冲。
+/// 还没攒够一块时返回 0（这是机制决定的延迟，约 35ms）。
+/// in48 传 NULL 且 frames<=0 时只排空环形缓冲。
+int rb_llvc_process(rb_llvc *ctx, const float *in48, int frames, float *out48, int outCap);
+
+/// 环形缓冲里还有多少 48k 样本可读
+int rb_llvc_pending(rb_llvc *ctx);
+
+/// 还没凑满一块的 16k 样本数（输入停止后上层据此触发 flush）
+int rb_llvc_partial(rb_llvc *ctx);
+
+/// 把残留不足一块的样本补零算掉。返回 1 表示产生了输出
+int rb_llvc_flush(rb_llvc *ctx);
+
+/// 清空所有缓冲与状态，换通话时调用
+void rb_llvc_reset(rb_llvc *ctx);
+
+void rb_llvc_destroy(rb_llvc *ctx);
+
+/// 输出增益（默认 1.30：LLVC 训练目标本身比原声低约 2.4dB）
+void rb_llvc_set_gain(rb_llvc *ctx, float gain);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

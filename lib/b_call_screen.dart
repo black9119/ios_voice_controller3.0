@@ -223,6 +223,8 @@ class _BCallScreenState extends State<BCallScreen> {
           children: <Widget>[
             _sheetHeader('原声'),
             _modelTile(const <String>['', '原声（关闭变声）']),
+            _sheetHeader('真实感音色 LLVC · 约 35ms 延迟'),
+            ...Globals.llvcVoiceModels.map(_modelTile),
             _sheetHeader('20 个端侧 RVC 音色'),
             ...Globals.voiceModels.map(_modelTile),
             const SizedBox(height: 12),

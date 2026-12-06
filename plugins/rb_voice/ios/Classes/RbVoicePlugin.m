@@ -1,6 +1,7 @@
 #import "RbVoicePlugin.h"
 
 #import "RbRvc.h"
+#import "RbLlvc.h"
 #import "rb_wsola.h"
 #import "rb_ns.h"
 
@@ -91,6 +92,9 @@ static void rb_log_footprint(NSString *tag) {
   // ---- RVC 端侧变声（iOS 16+ 且模型存在才启用，否则回退 WSOLA）----
   rb_rvc *_rvc;
   BOOL _rvcReady;
+  // ---- LLVC 端侧变声（音色 id 以 ll_ 开头时走这条，26ms 一块、约 35ms 延迟）----
+  rb_llvc *_llvc;
+  BOOL _llvcReady;
   NSString *_voice;
   NSString *_modelsDir;
   dispatch_queue_t _rvcQueue;
@@ -180,14 +184,14 @@ static void rb_log_footprint(NSString *tag) {
     dispatch_async(_rvcQueue, ^{
       [self switchVoice:voice];
       dispatch_async(dispatch_get_main_queue(), ^{
-        result(@(self->_rvcReady ? 1 : 0));
+        result(@((self->_rvcReady || self->_llvcReady) ? 1 : 0));
       });
     });
   } else if ([call.method isEqualToString:@"rvcAvailable"]) {
     result(@(rb_rvc_platform_supported() ? 1 : 0));
   } else if ([call.method isEqualToString:@"voiceReady"]) {
-    // 当前音色的端侧模型是否已装载成功（1=真的在跑 RVC，0=回退 WSOLA/原声）
-    result(@(_rvcReady ? 1 : 0));
+    // 当前音色的端侧模型是否已装载成功（1=真的在跑 RVC/LLVC，0=回退 WSOLA/原声）
+    result(@((_rvcReady || _llvcReady) ? 1 : 0));
   } else if ([call.method isEqualToString:@"preload"]) {
     // 进页面/选音色时就把模型编译好，接听那一刻直接开采集出声，不再现编译
     NSString *voice = @"";
@@ -198,7 +202,7 @@ static void rb_log_footprint(NSString *tag) {
     dispatch_async(_rvcQueue, ^{
       [self switchVoice:voice];
       dispatch_async(dispatch_get_main_queue(), ^{
-        result(@(self->_rvcReady ? 1 : 0));
+        result(@((self->_rvcReady || self->_llvcReady) ? 1 : 0));
       });
     });
   } else if ([call.method isEqualToString:@"setDenoise"]) {
@@ -273,27 +277,70 @@ static void rb_log_footprint(NSString *tag) {
   NSString *v = voice ?: @"";
   @synchronized(self) {
     // 同一个音色已经装载成功就直接复用，避免接听时又编译一遍 230MB 模型
-    if (v.length > 0 && _rvcReady && _rvc && [_voice isEqualToString:v]) return;
+    BOOL same = [_voice isEqualToString:v];
+    if (v.length > 0 && same && ((_rvcReady && _rvc) || (_llvcReady && _llvc))) return;
     // 先摘掉指针再销毁，音频线程/推理线程不会再摸到已释放的上下文
-    rb_rvc *old = _rvc;
+    rb_rvc *oldRvc = _rvc;
+    rb_llvc *oldLlvc = _llvc;
     _rvc = NULL;
+    _llvc = NULL;
     _rvcReady = NO;
-    if (old) rb_rvc_destroy(old);
+    _llvcReady = NO;
+    if (oldRvc) rb_rvc_destroy(oldRvc);
+    if (oldLlvc) rb_llvc_destroy(oldLlvc);
     _voice = [v copy];
+    if (_voice.length == 0) return;
+    _rvcDropped = 0;
+    _rvcMsTotal = 0;
+    _rvcBlocks = 0;
+
+    // 音色 id 以 ll_ 开头 = 走 LLVC（神经声码器转换，26ms 一块）；
+    // 其余仍走端侧 RVC（需要凑满 2.32 秒一片）。
+    if ([_voice hasPrefix:@"ll_"]) {
+      NSString *path = [self llvcModelPathForVoice:_voice];
+      if (path.length == 0) {
+        rb_flog(@"LLVC 音色 %@ 找不到模型文件，回退 WSOLA", _voice);
+        return;
+      }
+      rb_flog(@"开始装载 LLVC 音色 %@ ← %@", _voice, path.lastPathComponent);
+      _llvc = rb_llvc_create(path.UTF8String);
+      _llvcReady = (_llvc && rb_llvc_is_ready(_llvc)) ? YES : NO;
+      rb_log_footprint([NSString stringWithFormat:@"装载LLVC %@ 后", v]);
+      rb_flog(@"LLVC 音色 %@ 装载结果=%d", _voice, (int)_llvcReady);
+      return;
+    }
+
     if (!rb_rvc_platform_supported()) {
       rb_flog(@"模型未就绪或系统不支持，回退 WSOLA");
       return;
     }
-    if (_voice.length == 0) return;
     rb_flog(@"开始装载音色 %@", _voice);
     _rvc = rb_rvc_create([[self modelsDir] UTF8String], [_voice UTF8String]);
     _rvcReady = (_rvc && rb_rvc_is_ready(_rvc)) ? YES : NO;
-    _rvcDropped = 0;
-    _rvcMsTotal = 0;
-    _rvcBlocks = 0;
     rb_log_footprint([NSString stringWithFormat:@"装载%@后", v]);
     rb_flog(@"音色 %@ 装载结果=%d", _voice, (int)_rvcReady);
   }
+}
+
+/// LLVC 模型路径解析。优先级：
+///   1. 沙盒 Documents/rvc/<voice>.onnx         （用 AFC/文件 App 自己塞的，方便换音色不重装）
+///   2. 沙盒 Documents/rvc/llvc_<short>_16k.onnx
+///   3. 打进安装包的 flutter_assets/assets/llvc/llvc_<short>_16k.onnx
+/// 音色 id 形如 ll_f8312，short 即 f8312。
+- (NSString *)llvcModelPathForVoice:(NSString *)voice {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *dir = [self modelsDir];
+  NSString *a = [dir stringByAppendingPathComponent:[voice stringByAppendingString:@".onnx"]];
+  if ([fm fileExistsAtPath:a]) return a;
+  NSString *shortId = [voice hasPrefix:@"ll_"] ? [voice substringFromIndex:3] : voice;
+  NSString *file = [NSString stringWithFormat:@"llvc_%@_16k.onnx", shortId];
+  NSString *b = [dir stringByAppendingPathComponent:file];
+  if ([fm fileExistsAtPath:b]) return b;
+  NSString *c = [[NSBundle mainBundle] pathForResource:[file stringByDeletingPathExtension]
+                                                ofType:@"onnx"
+                                           inDirectory:@"flutter_assets/assets/llvc"];
+  if (c) return c;
+  return nil;
 }
 
 // ---------------- 引擎启停 ----------------
@@ -430,12 +477,14 @@ static void rb_log_footprint(NSString *tag) {
   if (!_loggedFirstBuf) {
     _loggedFirstBuf = YES;
     BOOL viaRvc = (_rvcReady && _rvc);
+    BOOL viaLlvc = (_llvcReady && _llvc);
     rb_flog(@"收到第一帧麦克风数据 frames=%d 路径=%@ 音色=%@ 降噪=%d/%d 音调=%.1f半音",
-            frames, viaRvc ? @"RVC(延迟约2.3s)" : @"WSOLA(延迟约40ms)",
+            frames,
+            viaLlvc ? @"LLVC(延迟约35ms)" : (viaRvc ? @"RVC(延迟约2.3s)" : @"WSOLA(延迟约40ms)"),
             _voice.length ? _voice : @"-", _nsOn, _nsLevel, _pitch);
     if (viaRvc) {
       // 通话里 2.3 秒延迟没法对话，提前喊一声，免得又被当成"卡顿"排查
-      rb_flog(@"警告：当前走端侧 RVC，单句需凑满一片(2.32s)才出音，实时通话建议用音高预设(WSOLA)");
+      rb_flog(@"警告：当前走端侧 RVC，单句需凑满一片(2.32s)才出音，实时通话建议改用 LLVC 音色或音高预设");
     }
     rb_log_footprint(@"首帧");
   }
@@ -459,7 +508,7 @@ static void rb_log_footprint(NSString *tag) {
     _cap = newCap;
   }
 
-  if (_rvcReady && _rvc) {
+  if ((_rvcReady && _rvc) || (_llvcReady && _llvc)) {
     [self enqueueFloats:proc count:frames];
     return;
   }
@@ -532,6 +581,24 @@ static void rb_log_footprint(NSString *tag) {
   });
 }
 
+// 当前引擎（RVC 或 LLVC）还有多少 48k 样本可读
+- (int)enginePending {
+  @synchronized(self) {
+    if (_llvcReady && _llvc) return rb_llvc_pending(_llvc);
+    if (_rvcReady && _rvc) return rb_rvc_pending(_rvc);
+    return 0;
+  }
+}
+
+// 当前引擎还没凑满一片的样本数
+- (int)enginePartial {
+  @synchronized(self) {
+    if (_llvcReady && _llvc) return rb_llvc_partial(_llvc);
+    if (_rvcReady && _rvc) return rb_rvc_partial(_rvc);
+    return 0;
+  }
+}
+
 - (void)drainRvc {
   int guard = 0;
   // RVC 一句需要 2.32 秒才凑满一片，之后还要把结果慢慢抽出来，
@@ -541,7 +608,7 @@ static void rb_log_footprint(NSString *tag) {
     int n = 0;
     BOOL flushNow = NO;
     @synchronized(self) {
-      if (!_running || !_rvcReady || !_rvc) {
+      if (!_running || !((_rvcReady && _rvc) || (_llvcReady && _llvc))) {
         _busy = NO;
         return;
       }
@@ -551,8 +618,8 @@ static void rb_log_footprint(NSString *tag) {
         memmove(_pend, _pend + n, (size_t)(_pendN - n) * sizeof(float));
         _pendN -= n;
         _lastInTime = CFAbsoluteTimeGetCurrent();
-      } else if (rb_rvc_pending(_rvc) <= 0) {
-        if (rb_rvc_partial(_rvc) > 0 &&
+      } else if ([self enginePending] <= 0) {
+        if ([self enginePartial] > 0 &&
             (CFAbsoluteTimeGetCurrent() - _lastInTime) > 0.12) {
           flushNow = YES; // 用户停下来了：把不满一片的余量补零算掉，短句才出音
         } else {
@@ -567,19 +634,23 @@ static void rb_log_footprint(NSString *tag) {
     CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
     // 与 switchVoice/stopEngine 的销毁互斥，避免音频线程用到已释放的 _rvc
     @synchronized(self) {
-      if (_rvcReady && _rvc) {
-        @try {
-          if (flushNow) {
+      @try {
+        if (flushNow) {
+          if (_llvcReady && _llvc) {
+            rb_llvc_flush(_llvc);
+          } else if (_rvcReady && _rvc) {
             rb_rvc_flush(_rvc);
-            _rvcFlush++ ;
-            outN = 0;
-          } else {
-            outN = rb_rvc_process(_rvc, n > 0 ? in : NULL, n, out, RB_WORK_CHUNK * 2);
           }
-        } @catch (NSException *e) {
-          NSLog(@"[RbRvc] 处理异常: %@", e.reason);
+          _rvcFlush++;
           outN = 0;
+        } else if (_llvcReady && _llvc) {
+          outN = rb_llvc_process(_llvc, n > 0 ? in : NULL, n, out, RB_WORK_CHUNK * 2);
+        } else if (_rvcReady && _rvc) {
+          outN = rb_rvc_process(_rvc, n > 0 ? in : NULL, n, out, RB_WORK_CHUNK * 2);
         }
+      } @catch (NSException *e) {
+        NSLog(@"[RbVoice] 处理异常: %@", e.reason);
+        outN = 0;
       }
     }
     CFTimeInterval dt = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
@@ -641,6 +712,14 @@ static void rb_log_footprint(NSString *tag) {
       _rvc = NULL;
       _rvcReady = NO;
       if (old) rb_rvc_destroy(old);
+    }
+  }
+  if (_llvc) {
+    @synchronized(self) {
+      rb_llvc *oldL = _llvc;
+      _llvc = NULL;
+      _llvcReady = NO;
+      if (oldL) rb_llvc_destroy(oldL);
     }
   }
   _rvcReady = NO;

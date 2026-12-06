@@ -216,8 +216,24 @@ class Globals {
   static String voiceModel = '';
   static const String _kVoiceModel = 'voice_model';
 
+  // ======== LLVC 音色（id 以 ll_ 开头，走 26ms 一块的神经变声） ========
+  /// 模型文件：assets/llvc/llvc_<id>_16k.onnx（打进包），
+  /// 也可放 Documents/rvc/<id>.onnx 覆盖（换音色不用重装）。
+  ///
+  /// 与上面 20 个 RVC 音色的本质区别：RVC 要凑满 2.32 秒才出声，
+  /// 通话里没法对话；LLVC 每 26ms 一块、端到端约 35ms，可以正常你来我往。
+  static const List<List<String>> llvcVoiceModels = <List<String>>[
+    <String>['ll_f8312', '女声 · 真声级'],
+  ];
+
+  /// 这个音色是不是走 LLVC（原生按前缀选引擎，Dart 侧只用来分组显示）
+  static bool isLlvc(String id) => id.startsWith('ll_');
+
   static String voiceLabel(String id) {
     for (final List<String> m in voiceModels) {
+      if (m[0] == id) return m[1];
+    }
+    for (final List<String> m in llvcVoiceModels) {
       if (m[0] == id) return m[1];
     }
     return '原声';
