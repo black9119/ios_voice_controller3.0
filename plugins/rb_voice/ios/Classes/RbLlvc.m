@@ -39,8 +39,8 @@
 #define LL_CTX_N 24
 #define LL_RING 96000 // 2 秒 @48k
 
-#define RES_TAPS 48
-#define RES_FC 0.15f // 7.2kHz / 48kHz：正好卡在 16k 的奈奎斯特之下
+#define RES_TAPS 96
+#define RES_FC 0.16f // 7.68kHz / 48kHz：6.5k 以内平直，9k 以上压到 -66dB 以下
 
 typedef struct rb_llvc {
   const OrtApi *ort;

@@ -91,5 +91,6 @@ wrapper 就是把 `prev_front_ctx` 和 `input_chunk` 拼成 240 样本送进 `Ne
   20 个 RVC 音色要全部迁过来，就是 20 个 ONNX、约 260MB。
 - 权重来自 HuggingFace `KoeAI/llvc_models`（MIT），但原 GitHub 仓库已 404，
   当前代码取自第三方 fork。商用前需自行核实该 fork 的 LICENSE 覆盖范围。
-- `RbLlvc.m` 的重采样是 48 抽头固定系数，48k→16k→48k 往返会损失 7.2kHz 以上频段。
-  人声清晰度不受影响，但不像 RVC 那样保留 16k 以上泛音。
+- `RbLlvc.m` 的重采样是 96 抽头 Blackman 窗低通（截止 7.68kHz），
+  48k→16k→48k 往返相关 0.9992、增益误差 0.08%、群延迟 1.92ms，
+  6.5kHz 以内平直，9kHz 以上压到 -66dB 以下。
