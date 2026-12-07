@@ -416,6 +416,22 @@ class ZegoService {
   /// 起原生采集并把处理后的 PCM 喂回 Zego
   Future<void> _startNativeCapture() async {
     voiceFallbackReason = null;
+    // 端侧变声（RVC / LLVC 都跑在 ONNX Runtime 上）只在 iOS 18 及以上启用。
+    // 低版本真机证据：iPhone 7 / iOS 12.5.7 一进变形就闪退（日志停在「开始装载
+    // LLVC 音色」，进程随即重启）。这类机器本来也不需要变声，直接走 Zego 自带
+    // 麦克风这条最朴素的路，少一层自己的采集引擎就少一处炸点。
+    bool osSupportsVoice = false;
+    try {
+      osSupportsVoice = await RbVoice.instance.rvcAvailable();
+    } catch (_) {}
+    if (!osSupportsVoice) {
+      _customCapture = false;
+      voiceFallbackReason = '本机系统不支持端侧变声（需要 iOS 18），这一通是原声';
+      RbVoice.instance.logf('跳过原生采集：本机系统不支持端侧变声，走 Zego 自带麦克风');
+      await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
+      await ZegoExpressEngine.instance.muteMicrophone(false);
+      return;
+    }
     try {
       RbVoice.instance.onPcm = _onNativePcm;
       // 顺序很关键：先起我们自己的采集引擎（含系统 VPIO），再让 Zego 接管自定义采集。
