@@ -274,6 +274,9 @@ static void rb_log_footprint(NSString *tag) {
         result(nil);
       });
     });
+  } else if ([call.method isEqualToString:@"playProbe"]) {
+    [self playProbe];
+    result(nil);
   } else if ([call.method isEqualToString:@"reassertSession"]) {
     // 停铃声/第三方播放器刚把会话关掉时立刻抢回来，比等看门狗快一秒
     dispatch_async(_engineQueue, ^{
@@ -759,6 +762,38 @@ static void rb_log_footprint(NSString *tag) {
     RbVoicePlugin *st = weakSelf;
     if (st) st->_sidPending -= n;
   }];
+}
+
+/// 自检音：接听后放一声 880Hz/250ms。
+/// 听不到这一声，说明本机输出链路（会话/路由/引擎）有问题，跟对方无关；
+/// 听得到但对方没声，就把责任明确划到对方的发送端。
+- (void)playProbe {
+  dispatch_async(_engineQueue, ^{
+    if (!self->_selfPlayer || !self->_playFmt) {
+      rb_flog(@"自检音跳过：播放节点没建好（engine=%@）", self->_engine ? @"在" : @"无");
+      return;
+    }
+    int sr = (int)self->_playFmt.sampleRate;
+    int n = (int)(sr * 0.25);
+    if (n <= 0) return;
+    AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:self->_playFmt
+                                                          frameCapacity:(AVAudioFrameCount)n];
+    if (!buf || !buf.floatChannelData) return;
+    buf.frameLength = (AVAudioFrameCount)n;
+    float *d = buf.floatChannelData[0];
+    int fade = sr / 50; // 20ms 淡入淡出，避免爆音
+    if (fade < 1) fade = 1;
+    for (int i = 0; i < n; i++) {
+      double t = (double)i / (double)sr;
+      float env = 1.0f;
+      if (i < fade) env = (float)i / (float)fade;
+      if (i > n - fade) env = (float)(n - i) / (float)fade;
+      d[i] = 0.22f * env * (float)sin(2.0 * M_PI * 880.0 * t);
+    }
+    if (!self->_selfPlayer.isPlaying) [self->_selfPlayer play];
+    [self->_selfPlayer scheduleBuffer:buf completionHandler:nil];
+    rb_flog(@"自检音已播放 880Hz/250ms（听不到=本机输出链路坏了）");
+  });
 }
 
 // ---------------- 采集回调 ----------------

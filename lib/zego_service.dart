@@ -202,6 +202,18 @@ class ZegoService {
         if (levels.isEmpty) return;
         final MapEntry<String, double> kv = levels.entries.first;
         final int now = DateTime.now().millisecondsSinceEpoch;
+        // 全程 0 就说明对方根本没在发声音，别在自己这边白折腾
+        if (kv.value <= 0.01) {
+          if (_silentSince == 0) _silentSince = now;
+          if (now - _silentSince > 8000 && now - _lastSilentWarn > 15000) {
+            _lastSilentWarn = now;
+            RbVoice.instance.logf(
+                '对方流持续静音 ${((now - _silentSince) / 1000).toStringAsFixed(0)}s：'
+                '问题在对方发送端（麦克风权限/静音键/对方 App 采集没起来），不是本机播放');
+          }
+        } else {
+          _silentSince = 0;
+        }
         if (now - _lastLevelLog < 2000) return;
         _lastLevelLog = now;
         RbVoice.instance.logf(
@@ -228,6 +240,8 @@ class ZegoService {
 
   static bool _levelOn = false;
   static int _lastLevelLog = 0;
+  static int _silentSince = 0;
+  static int _lastSilentWarn = 0;
 
   Future<void> _play(String streamId) async {
     if (streamId.isEmpty) return;

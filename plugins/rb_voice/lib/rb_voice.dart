@@ -171,6 +171,13 @@ class RbVoice {
     } catch (_) {}
   }
 
+  /// 放一声 880Hz 自检音，验证本机输出链路（会话/路由/引擎）是否活着。
+  Future<void> playProbe() async {
+    try {
+      await _channel.invokeMethod<void>('playProbe');
+    } catch (_) {}
+  }
+
   /// 立刻把音频会话抢回 PlayAndRecord/VoiceChat。
   ///
   /// 铃声走的是 audioplayers，它 stop 的时候会把自己那套会话关掉，

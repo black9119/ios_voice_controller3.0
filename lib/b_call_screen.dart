@@ -128,6 +128,8 @@ class _BCallScreenState extends State<BCallScreen> {
           .timeout(const Duration(milliseconds: 1500), onTimeout: () => 0);
       RbVoice.instance.logf('接听：预热结果 rate=$warm');
     }
+    // 放一声 880Hz 自检音：听到=本机输出链路正常，听不到=问题在本机，别再去查对方
+    RbVoice.instance.playProbe();
     RbVoice.instance.logFootprint('接听前');
     await _zego.send(<String, dynamic>{'type': 'accept'});
     RbVoice.instance.logf('接听：已发出 accept，开始推流');
