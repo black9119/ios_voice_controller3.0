@@ -347,11 +347,13 @@ class ZegoService {
       // PlayAndRecord 顶成 SoloAmbient（A 端 iOS 12 就是这样，接起后 1 秒整个
       // 变成 SoloAmbient，采集和输出同时死）。这里在几个关键节点各校正一次，
       // 次数少、间隔开，不会和 Zego 形成互拆。
-      for (final int ms in <int>[600, 1500, 3000]) {
-        Future<void>.delayed(Duration(milliseconds: ms), () {
-          if (!_publishing || _userId.isEmpty) return;
-          RbVoice.instance.reassertSession();
-        });
+      if (_customCapture) {
+        for (final int ms in <int>[600, 1500, 3000]) {
+          Future<void>.delayed(Duration(milliseconds: ms), () {
+            if (!_publishing || _userId.isEmpty || !_customCapture) return;
+            RbVoice.instance.reassertSession();
+          });
+        }
       }
       debugPrint('[Zego] 开始推流 $streamId');
       await _reapplyVoice();
@@ -460,13 +462,25 @@ class ZegoService {
       osSupportsVoice = await RbVoice.instance.rvcAvailable();
     } catch (_) {}
     if (!osSupportsVoice) {
-      // 低版本不跑模型，但仍然走自己的采集：A 端（iPhone 7 / iOS 12.5.7）
-      // 用 Zego 自带麦克风推出去的流，B 那边收到的声浪一直是 0.0，
-      // 而同一个 App 在 iOS 18 上用自定义采集推流是通的。
-      // 所以这里反过来：采集仍然自己来，只是音色不处理（0 半音、无模型），
-      // 同时把采集电平打进日志——本机到底有没有采到声音，一眼能看见。
+      // 低版本（iOS 12 / iPhone 7）彻底不走我们自己的采集引擎了。三条真机证据：
+      //  1) 引擎是全双工（采集 + 耳返输出共用一套 IO），占住输出通道后 Zego 的
+      //     远端播放出不来，右侧声浪恒 0.0 —— 这就是"B 端一直没声音"；
+      //  2) iOS 12 输入节点一次给 4800 帧，踩爆 WSOLA 的内部缓冲（SIGSEGV 闪退）；
+      //  3) 抢会话时 AVFAudio 抛 _engine->IsRunning()，进程 SIGABRT（v16 现场）。
+      // 这台机器本来就不需要变声，交回 Zego 自带麦克风 + Zego 自己的会话管理最稳。
       voiceFallbackReason = '本机系统不支持端侧变声（需要 iOS 18），这一通是原声';
-      RbVoice.instance.logf('低版本：不加载模型，但用原生采集做原声上行（0 半音）');
+      RbVoice.instance.logf('低版本：本机不启采集引擎，直接走 Zego 自带麦克风');
+      _customCapture = false;
+      try {
+        await ZegoExpressEngine.instance
+            .setAudioSource(ZegoAudioSourceType.Microphone);
+        await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
+        await ZegoExpressEngine.instance.muteMicrophone(false);
+        RbVoice.instance.logf('低版本：已切到 Zego 自带麦克风（采集源 Microphone）');
+      } catch (e) {
+        debugPrint('[RbVoice] 切回 Zego 自带麦克风失败: $e');
+      }
+      return;
     }
     try {
       RbVoice.instance.onPcm = _onNativePcm;

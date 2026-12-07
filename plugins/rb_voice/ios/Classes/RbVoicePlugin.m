@@ -91,6 +91,15 @@ static void rb_log_footprint(NSString *tag) {
 - (void)teardownEngineKeepModel;
 @end
 
+static int rb_perm_int(void) {
+  AVAudioSessionRecordPermission p = [AVAudioSession sharedInstance].recordPermission;
+  // 注意：这几个枚举值本身就是四字符码（'grnt'/'deny'/'undt'），
+  // 直接 (int) 打到日志里就是 1735552628 这种"垃圾值"，看不出是已授权。
+  if (p == AVAudioSessionRecordPermissionGranted) return 2;
+  if (p == AVAudioSessionRecordPermissionDenied) return 1;
+  return 0;
+}
+
 @implementation RbVoicePlugin {
   FlutterMethodChannel *_channel;
   AVAudioEngine *_engine;
@@ -205,6 +214,11 @@ static void rb_log_footprint(NSString *tag) {
     }
     _pitch = pitch ? pitch.doubleValue : 8.0;
     if ([voice isKindOfClass:[NSString class]]) _voice = [voice copy];
+    if (!rb_rvc_platform_supported()) {
+      rb_flog(@"enable：本机不支持端侧变声，不启采集引擎，直接返回 0（Dart 侧走 Zego 自带麦）");
+      result(@(0));
+      return;
+    }
     // 起引擎绝不能占着主线程：VPIO 的 setVoiceProcessingEnabled 内部会走
     // AVFCapture 的全局设备注册锁，和 Zego 的音频/设备枚举撞上会主线程死锁，
     // 表现就是接听瞬间被系统 watchdog 杀掉（闪退）
@@ -286,13 +300,22 @@ static void rb_log_footprint(NSString *tag) {
     [self playProbe];
     result(nil);
   } else if ([call.method isEqualToString:@"reassertSession"]) {
+    // 本机不跑自己的采集（iOS 12）时，会话完全归 Zego 管，这里不能插手：
+    // 一 setActive 就把 Zego 的输出单元拆了。
+    if (!rb_rvc_platform_supported()) {
+      rb_flog(@"reassertSession 跳过：本机不是端侧变声平台，会话归 Zego 管");
+      result(nil);
+      return;
+    }
     // 停铃声/第三方播放器刚把会话关掉时立刻抢回来，比等看门狗快一秒
     dispatch_async(_engineQueue, ^{
-      [self applySessionCategory];
+      [self applySessionCategory:YES];
       if (self->_engine && !self->_engine.isRunning) {
         NSError *e = nil;
         [self->_engine startAndReturnError:&e];
-        if (self->_selfPlayer) [self->_selfPlayer play];
+        if (self->_sidetoneOn && self->_selfPlayer) {
+          @try { [self->_selfPlayer play]; } @catch (NSException *e) {}
+        }
       }
       rb_flog(@"reassertSession：category=%@ 路由=%@ 采样率=%.0f",
               [AVAudioSession sharedInstance].category, [self routeDescription],
@@ -317,9 +340,40 @@ static void rb_log_footprint(NSString *tag) {
     dispatch_async(_engineQueue, ^{
       RbVoicePlugin *st = weakSelf;
       if (!st) { dispatch_async(dispatch_get_main_queue(), ^{ result(nil); }); return; }
-      if (st->_selfPlayer) st->_selfPlayer.volume = st->_sidetoneVolume;
-      rb_flog(@"耳返 %@ 音量=%.2f（开着外放容易啸叫，戴耳机最稳）",
-              st->_sidetoneOn ? @"开" : @"关", st->_sidetoneVolume);
+      if (st->_sidetoneOn) {
+        if (st->_engine && st->_running) {
+          if (!st->_selfPlayer && st->_playFmt) {
+            st->_selfPlayer = [[AVAudioPlayerNode alloc] init];
+            @try {
+              [st->_engine attachNode:st->_selfPlayer];
+              [st->_engine connect:st->_selfPlayer
+                                to:st->_engine.mainMixerNode
+                            format:st->_playFmt];
+            } @catch (NSException *e) {
+              rb_flog(@"耳返挂载失败：%@", e.reason);
+              st->_selfPlayer = nil;
+            }
+          }
+          if (st->_selfPlayer) {
+            st->_selfPlayer.volume = st->_sidetoneVolume;
+            @try {
+              if (!st->_selfPlayer.isPlaying) [st->_selfPlayer play];
+            } @catch (NSException *e) {
+              rb_flog(@"耳返启动失败：%@", e.reason);
+            }
+          }
+        }
+      } else if (st->_selfPlayer) {
+        // 关耳返就把 player 从引擎上摘掉，让引擎退回「只采集」，
+        // 把设备的输出通道完整还给 Zego。
+        @try { [st->_selfPlayer stop]; } @catch (NSException *e) {}
+        @try { [st->_engine disconnectNodeOutput:st->_selfPlayer]; } @catch (NSException *e) {}
+        @try { [st->_engine detachNode:st->_selfPlayer]; } @catch (NSException *e) {}
+        st->_selfPlayer = nil;
+      }
+      rb_flog(@"耳返 %@ 音量=%.2f 输出=%d（开着外放容易啸叫，戴耳机最稳）",
+              st->_sidetoneOn ? @"开" : @"关", st->_sidetoneVolume,
+              st->_selfPlayer ? 1 : 0);
       dispatch_async(dispatch_get_main_queue(), ^{ result(nil); });
     });
   } else if ([call.method isEqualToString:@"prewarm"]) {
@@ -337,15 +391,15 @@ static void rb_log_footprint(NSString *tag) {
     if ([prePitch isKindOfClass:[NSNumber class]]) _pitch = prePitch.doubleValue;
     if ([preVpio isKindOfClass:[NSNumber class]]) _vpioWanted = preVpio.boolValue;
     if (!rb_rvc_platform_supported()) {
-      // 低版本照样起采集引擎（Dart 会传 pitch=0、voice=""，只做原声上行）。
-      // 之前在这里直接跳过，是以为自己的引擎抢走了麦克风；实测 A 端改用
-      // Zego 自带麦克风之后，B 收到的仍然是 0.0，说明不是抢占。
-      // 现在反过来：自己采集，并把采集电平 RMS 写进日志，本机有没有声音直接可查。
-      _pitch = 0.0;
-      _voice = @"";
-      rb_flog(@"prewarm：本机系统 %@ 不支持端侧变声，改用原生采集做原声上行（麦克风权限=%d，0=未决 1=拒绝 2=允许）",
-              [UIDevice currentDevice].systemVersion,
-              (int)[AVAudioSession sharedInstance].recordPermission);
+      // 低版本（iOS 12）不再起我们自己的采集引擎。
+      // 真机证据：A 端起引擎后，(1) 4800 帧踩爆 WSOLA 缓冲直接 SIGSEGV；
+      // (2) 引擎是全双工，占住输出通道，Zego 的远端播放出不来，右侧声浪恒 0.0；
+      // (3) checkSession 抢会话时把 AVFAudio 抛出 _engine->IsRunning()，SIGABRT。
+      // 这个机型本来就不需要变声，交回 Zego 自带麦克风最稳。
+      rb_flog(@"prewarm：本机系统 %@ 不支持端侧变声，本机不启采集引擎（走 Zego 自带麦克风，麦克风权限=%d，2=已允许）",
+              [UIDevice currentDevice].systemVersion, rb_perm_int());
+      dispatch_async(dispatch_get_main_queue(), ^{ result(@(0)); });
+      return;
     }
     rb_flog(@"prewarm 音调=%.1f 半音 vpio=%d", _pitch, (int)_vpioWanted);
     dispatch_async(_engineQueue, ^{
@@ -360,7 +414,7 @@ static void rb_log_footprint(NSString *tag) {
     AVAudioSession *as = [AVAudioSession sharedInstance];
     AVAudioFormat *inFmt = _engine ? [_engine.inputNode inputFormatForBus:0] : nil;
     result(@{
-      @"perm" : @((int)as.recordPermission),
+      @"perm" : @(rb_perm_int()),
       @"category" : as.category ?: @"",
       @"mode" : as.mode ?: @"",
       @"sessionRate" : @((int)as.sampleRate),
@@ -533,7 +587,7 @@ static void rb_log_footprint(NSString *tag) {
 // ---------------- 引擎启停 ----------------
 
 /// 只改音频会话，不创建/重建引擎。可反复调用，代价很低。
-- (void)applySessionCategory {
+- (void)applySessionCategory:(BOOL)activate {
   NSError *err = nil;
   AVAudioSession *session = [AVAudioSession sharedInstance];
   // 通话默认走听筒，不强制 DefaultToSpeaker：避免接通后被钉成扬声器外放，
@@ -548,7 +602,11 @@ static void rb_log_footprint(NSString *tag) {
                   error:&err];
   [session setPreferredSampleRate:48000.0 error:nil];
   [session setPreferredIOBufferDuration:0.01 error:nil];
-  [session setActive:YES error:&err];
+  // 通话中不要再 setActive：它会把 Zego 正在用的输出单元拆掉重建，
+  // 对方的声音就断了。只有接听前那一次需要激活。
+  if (activate) {
+    [session setActive:YES error:&err];
+  }
   NSError *ovErr = nil;
   [session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:&ovErr];
   if (err) {
@@ -572,7 +630,7 @@ static void rb_log_footprint(NSString *tag) {
          withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
                error:&err];
   [session setPreferredSampleRate:48000.0 error:nil];
-  [self applySessionCategory];
+  [self applySessionCategory:YES];
   rb_flog(@"换频后会话采样率 %.0f", session.sampleRate);
 }
 
@@ -648,54 +706,45 @@ static void rb_log_footprint(NSString *tag) {
   AVAudioSession *session = [AVAudioSession sharedInstance];
   BOOL ok = [session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord];
   if (!ok) {
-    // 上一版为了不跟 Zego 抢，把这里改成「只记录」。真机 A 端（iPhone 7 / iOS 12）
-    // 立刻暴露了后果：接起后 1 秒会话被外部打成 SoloAmbient，从此既不能录也不能
-    // 走通话输出，上行声浪和右侧声浪同时归零——两边全哑。
-    // 所以必须抢回来，但要有节制：指数退避（1/2/4/8/16s），一通电话最多 8 次，
-    // 抢完就停，避免和 Zego 形成每秒互拆的循环。
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (_sessionFixCount >= 8) {
-      static NSTimeInterval lastComplain = 0;
-      if (now - lastComplain > 10.0) {
-        lastComplain = now;
-        rb_flog(@"会话仍是 %@，已抢回 8 次，停止再抢（避免和 Zego 互拆）", session.category);
-      }
-    } else {
-      int shift = _sessionFixCount < 4 ? _sessionFixCount : 4;
-      NSTimeInterval backoff = (NSTimeInterval)(1 << shift);
-      if (_lastRepairAt <= 0 || now - _lastRepairAt >= backoff) {
-        _lastRepairAt = now;
-        _sessionFixCount++;
-        rb_flog(@"会话被外部改成 %@ mode=%@ 路由=%@ → 抢回 PlayAndRecord（第%d次）",
-                session.category, session.mode, [self routeDescription], _sessionFixCount);
-        [self applySessionCategory];
-        if (_selfPlayer) [_selfPlayer play];
-      }
+    // 只改一次 category，且不 setActive。
+    // 通话中 setActive 会把 Zego 正在用的输出单元整个拆掉重建——v12~v16 的
+    // "对方没声音"基本都是这么产生的（真机日志：抢回后立刻 NSException
+    // _engine->IsRunning()，进程 SIGABRT）。改过一次就只记录，等通话结束随
+    // 引擎一起收，绝不和 Zego 互拆。
+    if (_sessionFixCount == 0) {
+      _sessionFixCount = 1;
+      rb_flog(@"会话被外部改成 %@ mode=%@ 路由=%@ → 改回 PlayAndRecord（不 setActive）",
+              session.category, session.mode, [self routeDescription]);
+      [self applySessionCategory:NO];
+    } else if (_sessionFixCount == 1) {
+      _sessionFixCount = 2;
+      rb_flog(@"会话仍是 %@，不再反复改（避免和 Zego 互拆）", session.category);
     }
   } else if (_sessionFixCount > 0) {
-    rb_flog(@"会话已恢复 PlayAndRecord（本轮共抢回 %d 次）", _sessionFixCount);
+    rb_flog(@"会话已恢复 PlayAndRecord（本轮改过 %d 次）", _sessionFixCount);
     _sessionFixCount = 0;
-    _lastRepairAt = 0;
   }
-  // 会话被关过之后我们的引擎也会停，顺手拉起来，否则耳返一直哑着。
-  // 真机 11:08 的日志：路由从 44.1k 切到 48k 后，旧引擎的格式失效，
-  // startAndReturnError 每秒返回 -10868，引擎再也回不来（采集彻底死掉，
-  // 对方那边就是"一直没声音"）。拉不起来就别硬拉，整体重搭一次。
+  // 引擎被停过：只尝试拉起一次，绝不重搭。
+  // 重搭会重置 VPIO 和整个音频链路，通话中那一下等于把对方的声音再掐一遍
+  // （真机 B 端日志：-10868 → 重搭引擎，紧接着右侧声浪整段 0.0）。
   if (_engine && !_engine.isRunning) {
     NSError *err = nil;
-    [_engine startAndReturnError:&err];
+    _engineRestartFails++;
+    @try {
+      [_engine startAndReturnError:&err];
+    } @catch (NSException *ex) {
+      rb_flog(@"拉起引擎抛异常：%@", ex.reason);
+      err = [NSError errorWithDomain:@"rb_voice" code:-1 userInfo:nil];
+    }
     if (err) {
-      _engineRestartFails++;
-      rb_flog(@"引擎被停过且拉不起来（第%d次）：%@ → 重搭引擎", _engineRestartFails,
+      rb_flog(@"引擎被停过（第%d次），拉起失败：%@（不重搭）", _engineRestartFails,
               err.localizedDescription);
-      [self teardownEngineKeepModel];
-      BOOL ok = [self startEngineWithSessionSetup:NO];
-      rb_flog(@"重搭引擎结果=%d rate=%d", (int)ok, _sampleRate);
-      if (ok) _engineRestartFails = 0;
     } else {
+      rb_flog(@"引擎被停过（第%d次），已重新拉起", _engineRestartFails);
       _engineRestartFails = 0;
-      rb_flog(@"引擎被停过，重新拉起成功");
-      if (_selfPlayer) [_selfPlayer play];
+      if (_sidetoneOn && _selfPlayer) {
+        @try { [_selfPlayer play]; } @catch (NSException *e) {}
+      }
     }
   }
 }
@@ -718,14 +767,14 @@ static void rb_log_footprint(NSString *tag) {
   if (_running) return YES;
 
   rb_flog(@"startEngine 开始（麦克风权限=%d，0=未决 1=拒绝 2=允许）",
-          (int)[AVAudioSession sharedInstance].recordPermission);
+          rb_perm_int());
   rb_log_footprint(@"起引擎前");
   NSError *err = nil;
   if (doSessionSetup) {
     // 只有第一次起引擎（接听前）才动会话。通话中重启引擎一律不碰会话，
     // 否则 setActive/setCategory 会把 Zego 正在用的输出单元拆掉重建，
     // 表现就是对方的声音一声都没有。
-    [self applySessionCategory];
+    [self applySessionCategory:YES];
   }
 
   _engine = [[AVAudioEngine alloc] init];
@@ -814,7 +863,11 @@ static void rb_log_footprint(NSString *tag) {
     _engine = nil;
     return NO;
   }
-  if (!_selfPlayer) {
+  // 只有耳返真的打开时才把 player 挂进 mainMixer。
+  // 一旦挂上，AVAudioEngine 就从「纯采集」变成「全双工」，会和 Zego 的远端播放
+  // 抢同一套音频 IO。真机证据：B 端一直挂着 player，右侧声浪恒 0.0、A 说话完全
+  // 听不见；而 v12 的 A 端没起引擎，右侧声浪 15.9/24.6，听得很清楚。
+  if (_sidetoneOn && !_selfPlayer) {
     _selfPlayer = [[AVAudioPlayerNode alloc] init];
     [_engine attachNode:_selfPlayer];
     [_engine connect:_selfPlayer to:_engine.mainMixerNode format:_playFmt];
@@ -847,10 +900,13 @@ static void rb_log_footprint(NSString *tag) {
     }
     return NO;
   }
-  if (_selfPlayer) {
-    [_selfPlayer play];
+  if (_sidetoneOn && _selfPlayer) {
+    @try { [_selfPlayer play]; } @catch (NSException *e) {
+      rb_flog(@"耳返启动异常：%@", e.reason);
+    }
   }
-  rb_flog(@"引擎启动完成 rate=%d 耳返=%@", _sampleRate, _sidetoneOn ? @"开" : @"关");
+  rb_flog(@"引擎启动完成 rate=%d 耳返=%@ 输出=%d（0=仅采集，不占输出通道）",
+          _sampleRate, _sidetoneOn ? @"开" : @"关", _selfPlayer ? 1 : 0);
   [self startSessionWatch];
   rb_log_footprint(@"起引擎后");
   return YES;

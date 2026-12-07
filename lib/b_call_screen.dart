@@ -69,12 +69,11 @@ class _BCallScreenState extends State<BCallScreen> {
       _status = 'ringing';
       if (mounted) setState(() {});
       RbVoice.instance.logf('来电 ${_number}');
-      // 仅在启用原生变声时才预热麦克风引擎：原声/系统麦模式下不起 VPIO，
-      // 避免与 Zego 引擎抢 AVFCapture 全局锁导致振铃阶段闪退。
-      if (Globals.useNativeVoice) {
-        RbVoice.instance.prewarm(
-            pitch: Globals.nativeVoicePitch, vpio: Globals.vpioEnabled);
-      }
+      // 振铃阶段不再预热麦克风引擎。真机 B 端日志：来电时预热，会话还停在铃声的
+      // Playback/44100，引擎就按 44100 建好了；接听时会话切成 48000，引擎被停、
+      // 拉起报 -10868，只能重搭——那一下正好把 Zego 的输出单元拆掉，右侧声浪整段 0.0。
+      // 现在改成：接听时先停铃声、把会话锁到 48k，再预热（见 _accept）。
+      RbVoice.instance.logf('来电：振铃阶段不预热引擎（等接听、会话锁 48k 后再起）');
       _createRecord();
       AudioManager().startRing(); // B 端振铃
     } else if (type == 'hangup' || type == 'reject') {
