@@ -86,7 +86,7 @@ static void rb_log_footprint(NSString *tag) {
 }
 
 @interface RbVoicePlugin ()
-- (BOOL)startEngineAllowRateRetry:(BOOL)allowRetry;
+- (BOOL)startEngineWithSessionSetup:(BOOL)doSessionSetup;
 - (void)teardownEngineKeepModel;
 @end
 
@@ -135,7 +135,6 @@ static void rb_log_footprint(NSString *tag) {
   int _sidPending;                 // 已排进播放器还没播完的帧数，用来兜住积压
   dispatch_source_t _sessionWatch;  // 会话看门狗：别人把会话切走就抢回来
   int _engineRestartFails;          // 引擎连续拉不起来次数（超过就整体重建）
-  BOOL _rateChecked;                // 本次启动是否已经为采样率重建过一次引擎
   int _sessionFixCount;
   NSString *_voice;
   NSString *_modelsDir;
@@ -536,13 +535,19 @@ static void rb_log_footprint(NSString *tag) {
   AVAudioSession *session = [AVAudioSession sharedInstance];
   // 通话默认走听筒，不强制 DefaultToSpeaker：避免接通后被钉成扬声器外放，
   // 外放声音又被自身麦克风回收送回对方形成回声。
+  // options 一定要显式要扬声器：PlayAndRecord + options:0 的默认输出是顶部听筒，
+  // 再叠 VoiceChat 模式音量被压得很低，对方的声音等于听不见。
+  // Zego 的 iOS SDK 自己会带 DefaultToSpeaker，我们后设一次就把它盖掉了。
   [session setCategory:AVAudioSessionCategoryPlayAndRecord
                    mode:AVAudioSessionModeVoiceChat
-                options:AVAudioSessionCategoryOptionAllowBluetooth
+                options:AVAudioSessionCategoryOptionDefaultToSpeaker |
+                        AVAudioSessionCategoryOptionAllowBluetooth
                   error:&err];
   [session setPreferredSampleRate:48000.0 error:nil];
   [session setPreferredIOBufferDuration:0.01 error:nil];
   [session setActive:YES error:&err];
+  NSError *ovErr = nil;
+  [session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:&ovErr];
   if (err) {
     rb_flog(@"音频会话设置告警: %@", err.localizedDescription);
   } else {
@@ -640,11 +645,11 @@ static void rb_log_footprint(NSString *tag) {
   AVAudioSession *session = [AVAudioSession sharedInstance];
   BOOL ok = [session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord];
   if (!ok) {
+    // 只记录，不抢。Zego 播放远端流时会自己配一次会话，我们这边再 setCategory/
+    // setActive 就是和它对着改，两边的 IO 反复被拆掉重建，最后谁也发不出声。
     _sessionFixCount++;
-    rb_flog(@"会话被切走（category=%@ mode=%@ 路由=%@ 音量=%.2f），第%d次抢回 PlayAndRecord",
-            session.category, session.mode, [self routeDescription], session.outputVolume,
-            _sessionFixCount);
-    [self applySessionCategory];
+    rb_flog(@"会话被外部改成 category=%@ mode=%@ 路由=%@ 音量=%.2f（已记录，不再抢回）",
+            session.category, session.mode, [self routeDescription], session.outputVolume);
   }
   // 会话被关过之后我们的引擎也会停，顺手拉起来，否则耳返一直哑着。
   // 真机 11:08 的日志：路由从 44.1k 切到 48k 后，旧引擎的格式失效，
@@ -658,7 +663,7 @@ static void rb_log_footprint(NSString *tag) {
       rb_flog(@"引擎被停过且拉不起来（第%d次）：%@ → 重搭引擎", _engineRestartFails,
               err.localizedDescription);
       [self teardownEngineKeepModel];
-      BOOL ok = [self startEngine];
+      BOOL ok = [self startEngineWithSessionSetup:NO];
       rb_flog(@"重搭引擎结果=%d rate=%d", (int)ok, _sampleRate);
       if (ok) _engineRestartFails = 0;
     } else {
@@ -670,11 +675,10 @@ static void rb_log_footprint(NSString *tag) {
 }
 
 - (BOOL)startEngine {
-  _rateChecked = NO;
-  return [self startEngineAllowRateRetry:YES];
+  return [self startEngineWithSessionSetup:YES];
 }
 
-- (BOOL)startEngineAllowRateRetry:(BOOL)allowRetry {
+- (BOOL)startEngineWithSessionSetup:(BOOL)doSessionSetup {
   if (_running && _engine) {
     // 预热已经起好引擎：这里只做音调同步，不能再 setActive —— Zego 此刻正在
     // 为自己那套 IO 激活会话，两边同时 setActive 会互相等，主线程被看门狗打死就是闪退。
@@ -691,8 +695,12 @@ static void rb_log_footprint(NSString *tag) {
           (int)[AVAudioSession sharedInstance].recordPermission);
   rb_log_footprint(@"起引擎前");
   NSError *err = nil;
-  [self applySessionCategory];
-  [self force48kIfNeeded];
+  if (doSessionSetup) {
+    // 只有第一次起引擎（接听前）才动会话。通话中重启引擎一律不碰会话，
+    // 否则 setActive/setCategory 会把 Zego 正在用的输出单元拆掉重建，
+    // 表现就是对方的声音一声都没有。
+    [self applySessionCategory];
+  }
 
   _engine = [[AVAudioEngine alloc] init];
   if (!_engine) return NO;
@@ -738,24 +746,11 @@ static void rb_log_footprint(NSString *tag) {
   }
   _sampleRate = (int)fmt.sampleRate;
 
-  // 采集格式必须是 48000。LLVC 的 48k↔16k 三倍抽取/插值是写死的，
-  // 真机 11:08 那一通拿到 44100（会话报 48000、输入节点却是 44100，
-  // 典型的上一次会话残余格式），结果整体升 1.5 个半音、语速也变了，
-  // 对方听到的就是"糊、听不清"。这里发现不对就重搭一次引擎。
-  if (allowRetry && _sampleRate != 48000 && !_rateChecked) {
-    _rateChecked = YES;
-    rb_flog(@"采集格式 %d Hz 不是 48000，重建一次引擎换回 48k", _sampleRate);
-    @try {
-      [input removeTapOnBus:0];
-    } @catch (NSException *e) {
-    }
-    [_engine stop];
-    _engine = nil;
-    _running = NO;
-    // 不在这里 setActive:NO：那一下会把 Zego 正在播的对方声音一起掐掉。
-    // 只把偏好改回 48k，重搭的引擎自然会按 48k 建。
-    [[AVAudioSession sharedInstance] setPreferredSampleRate:48000.0 error:nil];
-    return [self startEngineAllowRateRetry:NO];
+  // 采样率不是 48000 时不再重建引擎（重建会重置 VPIO 和整个音频链路，
+  // 通话中那一下直接让对方的声音消失）。改成：这一通不加载 LLVC，
+  // 用 WSOLA 顶着；WSOLA 本身是按实际采样率建的，不会走音。
+  if (_sampleRate != 48000) {
+    rb_flog(@"采集格式 %d Hz 不是 48000：这一通不加载 LLVC（避免走音），走 WSOLA", _sampleRate);
   }
 
   _shifter = rb_wsola_create(_sampleRate, (float)_pitch);

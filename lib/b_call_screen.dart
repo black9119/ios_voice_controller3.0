@@ -113,10 +113,9 @@ class _BCallScreenState extends State<BCallScreen> {
     // audioplayers 停铃声会把音频会话一起关掉，App 掉回 SoloAmbient，
     // 对方的声音和耳返就全没了。停完立刻抢回来，稍后再补一次。
     await Future<void>.delayed(const Duration(milliseconds: 120));
+    // 只在推流前抢一次会话（此时 Zego 还没开始播远端流，不会和它抢）。
+    // 之前 900ms 那次落在通话中，会把 Zego 的输出单元拆掉，远端彻底没声。
     await RbVoice.instance.reassertSession();
-    Future<void>.delayed(const Duration(milliseconds: 900), () {
-      RbVoice.instance.reassertSession();
-    });
     setState(() => _status = 'in_call');
     _startTimer();
     // 仅在启用原生变声时预热引擎；原声模式不起 VPIO，避免与 Zego 抢锁。

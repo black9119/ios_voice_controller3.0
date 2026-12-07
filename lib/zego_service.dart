@@ -312,8 +312,11 @@ class ZegoService {
       if (_publishing || _userId.isEmpty) return;
       // 铃声用 audioplayers 播过，音频会话可能停在「播放」态，
       // 这里重新锁回听筒 + 通话模式，保证硬件回声消除生效
-      await ZegoExpressEngine.instance.setAudioRouteToSpeaker(false);
-      RbVoice.instance.logf('Zego: 已设听筒路由');
+      // 扬声器。之前一直是听筒，听筒叠加 VoiceChat 模式音量被压得很低，
+      // 加上我们自己的引擎也会把会话改成 PlayAndRecord，实际输出等于哑的。
+      // 先用扬声器把「B 到底能不能出声」这件事确认掉，回声后面单独治。
+      await ZegoExpressEngine.instance.setAudioRouteToSpeaker(true);
+      RbVoice.instance.logf('Zego: 已设扬声器路由');
       await ZegoExpressEngine.instance
           .setAudioDeviceMode(ZegoAudioDeviceMode.Communication);
       RbVoice.instance.logf('Zego: 已设 Communication 模式');
