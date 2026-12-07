@@ -322,7 +322,7 @@ class _BCallScreenState extends State<BCallScreen> {
   /// 耳返：把自己的变声结果放出来听。开着外放会啸叫，提示戴耳机。
   Future<void> _toggleSidetone() async {
     final bool next = !Globals.sidetoneEnabled;
-    await ZegoService.instance.setSidetone(next);
+    await ZegoService().setSidetone(next);
     if (!mounted) return;
     setState(() {});
     _snack(next ? '耳返已开：现在能听到自己的变声（外放易啸叫，建议戴耳机）' : '耳返已关闭');
