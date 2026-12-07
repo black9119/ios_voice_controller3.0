@@ -132,6 +132,17 @@ class RbVoice {
   }
 
   /// 当前设备是否支持端侧 RVC（iOS 16+）。iOS 12 返回 false。
+  /// 音频链路一次性快照（权限/会话/路由/引擎采样率），排查用
+  Future<Map<String, dynamic>> audioInfo() async {
+    try {
+      final Map<String, dynamic>? m =
+          await _channel.invokeMapMethod<String, dynamic>('audioInfo');
+      return m ?? <String, dynamic>{};
+    } catch (_) {
+      return <String, dynamic>{};
+    }
+  }
+
   Future<bool> rvcAvailable() async {
     try {
       final int? ok = await _channel.invokeMethod<int>('rvcAvailable');

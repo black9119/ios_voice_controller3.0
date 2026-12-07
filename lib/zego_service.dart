@@ -219,6 +219,15 @@ class ZegoService {
         RbVoice.instance.logf(
             '右侧声浪 ${kv.key}=${kv.value.toStringAsFixed(1)}（0 表示收到的是静音）');
       };
+      // 上行声浪：本机采集/推出去的能量。这一条是判断"到底谁没出声"的关键：
+      // 右侧=0 且自己上行也=0 → 两边都没发；右侧=0 但自己上行>0 → 对方接收侧的问题。
+      ZegoExpressEngine.onCapturedSoundLevelUpdate = (double level) {
+        final int now = DateTime.now().millisecondsSinceEpoch;
+        if (now - _lastCapLog < 2000) return;
+        _lastCapLog = now;
+        RbVoice.instance.logf(
+            '上行声浪 ${level.toStringAsFixed(1)}（0 表示本机没采集到声音/没推出去）');
+      };
       ZegoExpressEngine.instance
           .startSoundLevelMonitor(config: ZegoSoundLevelConfig(200, false));
       RbVoice.instance.logf('Zego 声浪监测已开启');
@@ -240,6 +249,7 @@ class ZegoService {
 
   static bool _levelOn = false;
   static int _lastLevelLog = 0;
+  static int _lastCapLog = 0;
   static int _silentSince = 0;
   static int _lastSilentWarn = 0;
 
@@ -307,6 +317,18 @@ class ZegoService {
       await ZegoExpressEngine.instance
           .setAudioDeviceMode(ZegoAudioDeviceMode.Communication);
       RbVoice.instance.logf('Zego: 已设 Communication 模式');
+      try {
+        final Map<String, dynamic> info = await RbVoice.instance.audioInfo();
+        final bool muted = await ZegoExpressEngine.instance.isMicrophoneMuted();
+        RbVoice.instance.logf(
+            '音频快照 权限=${info['perm']}(0未决 1拒绝 2允许) 会话=${info['category']}/${info['mode']} '
+            '会话率=${info['sessionRate']} 路由=${info['route']} 音量=${info['volume']} '
+            '引擎=${info['engineRunning']} 引擎率=${info['engineRate']} '
+            '模型=${info['voiceReady']} 麦克风静音=$muted');
+      } catch (e) {
+        RbVoice.instance.logf('音频快照失败: $e');
+      }
+      _startLevelMonitor();
       if (Globals.useNativeVoice) {
         // 2.0：自定义采集。enableCustomAudioIO 必须在 startPublishingStream 之前
         await _startNativeCapture();

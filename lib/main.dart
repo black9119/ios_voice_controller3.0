@@ -1,13 +1,21 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import 'app_fonts.dart';
 import 'b_call_screen.dart';
 import 'dialer_screen.dart';
 import 'globals.dart';
+import 'package:rb_voice/rb_voice.dart';
+
+const String kBuildTag = 'v13';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Globals.loadConfig();
+  // 构建标记：每次拉日志第一眼就能确认对方手机上装的是哪一版
+  RbVoice.instance.logf('===== App 启动 构建=$kBuildTag =====');
+  RbVoice.instance.logf('系统 ${Platform.operatingSystem} ${Platform.operatingSystemVersion}');
   runApp(const MyApp());
 }
 

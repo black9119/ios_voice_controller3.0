@@ -352,6 +352,23 @@ static void rb_log_footprint(NSString *tag) {
         result(@(ok ? self->_sampleRate : 0));
       });
     });
+  } else if ([call.method isEqualToString:@"audioInfo"]) {
+    // 一次性把「能不能录、录出来是什么格式、走哪条路、输出多大」全抖出来。
+    // 排查"对方听不到我"时，这几项能直接把人分成两类：没授权 / 授权了但采集坏了。
+    AVAudioSession *as = [AVAudioSession sharedInstance];
+    AVAudioFormat *inFmt = _engine ? [_engine.inputNode inputFormatForBus:0] : nil;
+    result(@{
+      @"perm" : @((int)as.recordPermission),
+      @"category" : as.category ?: @"",
+      @"mode" : as.mode ?: @"",
+      @"sessionRate" : @((int)as.sampleRate),
+      @"route" : [self routeDescription] ?: @"",
+      @"volume" : @(as.outputVolume),
+      @"engineRunning" : @(_running && _engine.isRunning),
+      @"engineRate" : @(inFmt ? (int)inFmt.sampleRate : 0),
+      @"voiceReady" : @((_rvcReady || _llvcReady) ? 1 : 0),
+      @"sidetone" : @(_sidetoneOn ? 1 : 0),
+    });
   } else if ([call.method isEqualToString:@"stop"]) {
     dispatch_async(_engineQueue, ^{
       [self stopEngine];
