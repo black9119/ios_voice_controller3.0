@@ -222,7 +222,14 @@ static void emit_chunk(rb_llvc *c) {
 
 // ---------------- 对外接口 ----------------
 
-int rb_llvc_platform_supported(void) { return 1; }
+int rb_llvc_platform_supported(void) {
+  // 和 RVC 保持同一条线：只在 iOS 18 及以上真正启用。
+  // 真机证据：iPhone 7（iOS 12.5.7）在 rb_llvc_create 里直接闪退，
+  // 日志停在「开始装载 LLVC 音色」这一行，进程随即重启（pid 变了）。
+  // ONNX Runtime 1.30 的会话创建在 iOS 12 上不安全，别拿它赌。
+  if (@available(iOS 18.0, *)) return 1;
+  return 0;
+}
 
 int rb_llvc_is_ready(rb_llvc *ctx) { return ctx ? ctx->ready : 0; }
 
@@ -231,6 +238,7 @@ void rb_llvc_set_gain(rb_llvc *ctx, float gain) {
 }
 
 rb_llvc *rb_llvc_create(const char *modelPath) {
+  if (!rb_llvc_platform_supported()) return NULL;
   res_init();
   rb_llvc *c = (rb_llvc *)calloc(1, sizeof(rb_llvc));
   if (!c) return NULL;

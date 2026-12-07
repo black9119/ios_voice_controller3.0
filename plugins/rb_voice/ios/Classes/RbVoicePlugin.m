@@ -387,6 +387,11 @@ static void rb_log_footprint(NSString *tag) {
     // 音色 id 以 ll_ 开头 = 走 LLVC（神经声码器转换，26ms 一块）；
     // 其余仍走端侧 RVC（需要凑满 2.32 秒一片）。
     if ([_voice hasPrefix:@"ll_"]) {
+      if (!rb_llvc_platform_supported()) {
+        rb_flog(@"本机系统 %@ 不支持 LLVC（需要 iOS 18+），这一通回退 WSOLA 变调",
+                [UIDevice currentDevice].systemVersion);
+        return;
+      }
       NSString *path = [self llvcModelPathForVoice:_voice];
       if (path.length == 0) {
         rb_flog(@"LLVC 音色 %@ 找不到模型文件，回退 WSOLA", _voice);
