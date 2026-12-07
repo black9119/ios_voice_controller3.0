@@ -428,6 +428,10 @@ class ZegoService {
       _customCapture = false;
       voiceFallbackReason = '本机系统不支持端侧变声（需要 iOS 18），这一通是原声';
       RbVoice.instance.logf('跳过原生采集：本机系统不支持端侧变声，走 Zego 自带麦克风');
+      // 关键：预热阶段可能已经把原生引擎拉起来了，它攥着麦克风输入，
+      // Zego 用自己的采集只会拿到静音（真机：对方声浪 0.0 一整天）。
+      // 先停掉自己的引擎，把麦克风完整交还给 SDK。
+      await RbVoice.instance.stop();
       await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
       await ZegoExpressEngine.instance.muteMicrophone(false);
       return;

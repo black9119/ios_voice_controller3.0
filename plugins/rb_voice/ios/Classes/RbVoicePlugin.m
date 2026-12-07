@@ -85,6 +85,11 @@ static void rb_log_footprint(NSString *tag) {
   rb_flog(@"内存%@ footprint=%.0fMB（iPhone XR 可用上限约 1.4GB）", tag, rb_footprint_mb());
 }
 
+@interface RbVoicePlugin ()
+- (BOOL)startEngineAllowRateRetry:(BOOL)allowRetry;
+- (void)teardownEngineKeepModel;
+@end
+
 @implementation RbVoicePlugin {
   FlutterMethodChannel *_channel;
   AVAudioEngine *_engine;
@@ -129,6 +134,8 @@ static void rb_log_footprint(NSString *tag) {
   float _sidetoneVolume;
   int _sidPending;                 // 已排进播放器还没播完的帧数，用来兜住积压
   dispatch_source_t _sessionWatch;  // 会话看门狗：别人把会话切走就抢回来
+  int _engineRestartFails;          // 引擎连续拉不起来次数（超过就整体重建）
+  BOOL _rateChecked;                // 本次启动是否已经为采样率重建过一次引擎
   int _sessionFixCount;
   NSString *_voice;
   NSString *_modelsDir;
@@ -328,6 +335,16 @@ static void rb_log_footprint(NSString *tag) {
     }
     if ([prePitch isKindOfClass:[NSNumber class]]) _pitch = prePitch.doubleValue;
     if ([preVpio isKindOfClass:[NSNumber class]]) _vpioWanted = preVpio.boolValue;
+    if (!rb_rvc_platform_supported()) {
+      // iOS 18 以下不跑端侧模型。这里如果照样起引擎，它会一直占着麦克风输入，
+      // 后面 Zego 用自己的采集就只能拿到静音——A（iPhone 7 / iOS 12）那边
+      // 就是这样一声不出的。直接不起，交给 Zego 自带麦克风。
+      rb_flog(@"prewarm 跳过：本机系统 %@ 不支持端侧变声，不占用麦克风（麦克风权限=%d，0=未决 1=拒绝 2=允许）",
+              [UIDevice currentDevice].systemVersion,
+              (int)[AVAudioSession sharedInstance].recordPermission);
+      result(@(0));
+      return;
+    }
     rb_flog(@"prewarm 音调=%.1f 半音 vpio=%d", _pitch, (int)_vpioWanted);
     dispatch_async(_engineQueue, ^{
       BOOL ok = [self startEngine];
@@ -390,6 +407,10 @@ static void rb_log_footprint(NSString *tag) {
       if (!rb_llvc_platform_supported()) {
         rb_flog(@"本机系统 %@ 不支持 LLVC（需要 iOS 18+），这一通回退 WSOLA 变调",
                 [UIDevice currentDevice].systemVersion);
+        return;
+      }
+      if (_sampleRate > 0 && _sampleRate != 48000) {
+        rb_flog(@"采集采样率 %d 不是 48000，LLVC 会走音，这一通回退 WSOLA", _sampleRate);
         return;
       }
       NSString *path = [self llvcModelPathForVoice:_voice];
@@ -559,6 +580,44 @@ static void rb_log_footprint(NSString *tag) {
   dispatch_resume(_sessionWatch);
 }
 
+/// 只拆采集/播放引擎，保留已装载的 LLVC/RVC 模型（重建后 switchVoice 会直接复用）
+- (void)teardownEngineKeepModel {
+  if (_sessionWatch) {
+    dispatch_source_cancel(_sessionWatch);
+    _sessionWatch = nil;
+  }
+  if (_selfPlayer) {
+    @try {
+      [_selfPlayer stop];
+    } @catch (NSException *e) {
+    }
+    _selfPlayer = nil;
+  }
+  _sidPending = 0;
+  _playFmt = nil;
+  if (_engine) {
+    @try {
+      [_engine.inputNode removeTapOnBus:0];
+    } @catch (NSException *e) {
+    }
+    [_engine stop];
+    _engine = nil;
+  }
+  if (_shifter) {
+    rb_wsola_destroy(_shifter);
+    _shifter = NULL;
+  }
+  if (_ns) {
+    rb_ns_destroy(_ns);
+    _ns = NULL;
+  }
+  if (_nsBuf) { free(_nsBuf); _nsBuf = NULL; }
+  if (_in16) { free(_in16); _in16 = NULL; }
+  if (_out16) { free(_out16); _out16 = NULL; }
+  _cap = 0;
+  _running = NO;
+}
+
 - (void)checkSession {
   if (!_running) return;
   AVAudioSession *session = [AVAudioSession sharedInstance];
@@ -570,16 +629,35 @@ static void rb_log_footprint(NSString *tag) {
             _sessionFixCount);
     [self applySessionCategory];
   }
-  // 会话被关过之后我们的引擎也会停，顺手拉起来，否则耳返一直哑着
+  // 会话被关过之后我们的引擎也会停，顺手拉起来，否则耳返一直哑着。
+  // 真机 11:08 的日志：路由从 44.1k 切到 48k 后，旧引擎的格式失效，
+  // startAndReturnError 每秒返回 -10868，引擎再也回不来（采集彻底死掉，
+  // 对方那边就是"一直没声音"）。拉不起来就别硬拉，整体重搭一次。
   if (_engine && !_engine.isRunning) {
     NSError *err = nil;
     [_engine startAndReturnError:&err];
-    rb_flog(@"引擎被停过，重新拉起%@", err ? [@"：" stringByAppendingString:err.localizedDescription] : @"成功");
-    if (_selfPlayer) [_selfPlayer play];
+    if (err) {
+      _engineRestartFails++;
+      rb_flog(@"引擎被停过且拉不起来（第%d次）：%@ → 重搭引擎", _engineRestartFails,
+              err.localizedDescription);
+      [self teardownEngineKeepModel];
+      BOOL ok = [self startEngine];
+      rb_flog(@"重搭引擎结果=%d rate=%d", (int)ok, _sampleRate);
+      if (ok) _engineRestartFails = 0;
+    } else {
+      _engineRestartFails = 0;
+      rb_flog(@"引擎被停过，重新拉起成功");
+      if (_selfPlayer) [_selfPlayer play];
+    }
   }
 }
 
 - (BOOL)startEngine {
+  _rateChecked = NO;
+  return [self startEngineAllowRateRetry:YES];
+}
+
+- (BOOL)startEngineAllowRateRetry:(BOOL)allowRetry {
   if (_running && _engine) {
     // 预热已经起好引擎：这里只做音调同步，不能再 setActive —— Zego 此刻正在
     // 为自己那套 IO 激活会话，两边同时 setActive 会互相等，主线程被看门狗打死就是闪退。
@@ -592,7 +670,8 @@ static void rb_log_footprint(NSString *tag) {
   }
   if (_running) return YES;
 
-  rb_flog(@"startEngine 开始");
+  rb_flog(@"startEngine 开始（麦克风权限=%d，0=未决 1=拒绝 2=允许）",
+          (int)[AVAudioSession sharedInstance].recordPermission);
   rb_log_footprint(@"起引擎前");
   NSError *err = nil;
   [self applySessionCategory];
@@ -641,6 +720,27 @@ static void rb_log_footprint(NSString *tag) {
     rb_wsola_destroy(_shifter);
   }
   _sampleRate = (int)fmt.sampleRate;
+
+  // 采集格式必须是 48000。LLVC 的 48k↔16k 三倍抽取/插值是写死的，
+  // 真机 11:08 那一通拿到 44100（会话报 48000、输入节点却是 44100，
+  // 典型的上一次会话残余格式），结果整体升 1.5 个半音、语速也变了，
+  // 对方听到的就是"糊、听不清"。这里发现不对就重搭一次引擎。
+  if (allowRetry && _sampleRate != 48000 && !_rateChecked) {
+    _rateChecked = YES;
+    rb_flog(@"采集格式 %d Hz 不是 48000，重建一次引擎换回 48k", _sampleRate);
+    @try {
+      [input removeTapOnBus:0];
+    } @catch (NSException *e) {
+    }
+    [_engine stop];
+    _engine = nil;
+    _running = NO;
+    // 不在这里 setActive:NO：那一下会把 Zego 正在播的对方声音一起掐掉。
+    // 只把偏好改回 48k，重搭的引擎自然会按 48k 建。
+    [[AVAudioSession sharedInstance] setPreferredSampleRate:48000.0 error:nil];
+    return [self startEngineAllowRateRetry:NO];
+  }
+
   _shifter = rb_wsola_create(_sampleRate, (float)_pitch);
   if (!_shifter) {
     _engine = nil;
@@ -1092,6 +1192,7 @@ static void rb_log_footprint(NSString *tag) {
 
 - (void)stopEngine {
   rb_flog(@"stopEngine 开始");
+  _playFmt = nil;
   if (_sessionWatch) {
     dispatch_source_cancel(_sessionWatch);
     _sessionWatch = nil;
