@@ -119,6 +119,8 @@ static void rb_log_footprint(NSString *tag) {
   int _outN;
   /// LLVC 输入电平归一增益（慢速，约 2 秒时间常数）
   double _agcGain;
+  /// 是否启用系统 VPIO（AEC）。关掉就等于放弃回声消除，但能换回正常播放。
+  BOOL _vpioWanted;
   NSString *_voice;
   NSString *_modelsDir;
   dispatch_queue_t _rvcQueue;
@@ -270,11 +272,14 @@ static void rb_log_footprint(NSString *tag) {
     // 预热时就要把当前预设的音调带进来：shifter 是按 _pitch 建的，
     // 这里不设就只能用默认 8.0，用户选了别的预设也听不出变化。
     NSNumber *prePitch = nil;
+    NSNumber *preVpio = nil;
     if ([call.arguments isKindOfClass:[NSDictionary class]]) {
       prePitch = ((NSDictionary *)call.arguments)[@"pitch"];
+      preVpio = ((NSDictionary *)call.arguments)[@"vpio"];
     }
     if ([prePitch isKindOfClass:[NSNumber class]]) _pitch = prePitch.doubleValue;
-    rb_flog(@"prewarm 音调=%.1f 半音", _pitch);
+    if ([preVpio isKindOfClass:[NSNumber class]]) _vpioWanted = preVpio.boolValue;
+    rb_flog(@"prewarm 音调=%.1f 半音 vpio=%d", _pitch, (int)_vpioWanted);
     dispatch_async(_engineQueue, ^{
       BOOL ok = [self startEngine];
       dispatch_async(dispatch_get_main_queue(), ^{
@@ -479,22 +484,28 @@ static void rb_log_footprint(NSString *tag) {
   // 系统级 VPIO：自带 AEC/AGC/NS。
   // 切到 Zego 自定义采集后，Zego 的 3A 不再作用于此链路，必须在这里补上。
   if (@available(iOS 13.0, *)) {
-    NSError *vpErr = nil;
-    rb_flog(@"开始启用 VPIO");
-    if ([input setVoiceProcessingEnabled:YES error:&vpErr]) {
-      // 上一版把 AGC 关掉是错的：关了之后 VPIO 不再把话筒抬到可用电平，
-      // 采集只剩底噪级的信号——对面听"没声音"，同时这点电平喂给 LLVC 会被
-      // 当成 speech 硬放大，出来就是一股电音。这里恢复系统 AGC。
-      if ([input respondsToSelector:@selector(setVoiceProcessingAGCEnabled:)]) {
-        [input setVoiceProcessingAGCEnabled:YES];
-        rb_flog(@"VPIO 已启用（AEC + 系统 AGC 开）");
-      } else {
-        rb_flog(@"VPIO 已启用（系统 AEC/AGC/NS 默认）");
-      }
-    } else if (vpErr) {
-      rb_flog(@"VPIO 启用失败: %@", vpErr.localizedDescription);
+    if (!_vpioWanted) {
+      // VoiceProcessingIO 会独占 I/O 单元。真机 09:31 的日志：拉流 Playing、
+      // 路由 Receiver、系统音量 1.00，却一声都听不到——Zego 自己的播放被 VPIO
+      // 掐掉了。先关掉换回正常通话，回声后面单独治。
+      rb_flog(@"VPIO 已按开关关闭：裸采集（AEC 交给 Zego 侧）");
     } else {
-      rb_flog(@"VPIO 启用失败（无错误信息）");
+      NSError *vpErr = nil;
+      rb_flog(@"开始启用 VPIO");
+      if ([input setVoiceProcessingEnabled:YES error:&vpErr]) {
+        // AGC 必须留开：关掉之后 VPIO 不再把话筒抬到可用电平，采集只剩底噪级，
+        // 对面听着像"没声音"，这点电平进 LLVC 又会被硬放大成电音。
+        if ([input respondsToSelector:@selector(setVoiceProcessingAGCEnabled:)]) {
+          [input setVoiceProcessingAGCEnabled:YES];
+          rb_flog(@"VPIO 已启用（AEC + 系统 AGC 开）");
+        } else {
+          rb_flog(@"VPIO 已启用（系统 AEC/AGC/NS 默认）");
+        }
+      } else if (vpErr) {
+        rb_flog(@"VPIO 启用失败: %@", vpErr.localizedDescription);
+      } else {
+        rb_flog(@"VPIO 启用失败（无错误信息）");
+      }
     }
   }
 
@@ -578,7 +589,9 @@ static void rb_log_footprint(NSString *tag) {
     double target = 0.10; // -20 dBFS
     double g = target / rms;
     if (g < 0.5) g = 0.5;
-    if (g > 5.0) g = 5.0;
+    // 真机采集电平只有 -35 dBFS 左右（远低于训练语料），补偿上限给到 8 倍(+18dB)，
+    // 否则模型吃的是低电平信号，出来的音色发毛发电。
+    if (g > 8.0) g = 8.0;
     if (_agcGain < 0.01) _agcGain = g;
     _agcGain += (g - _agcGain) * 0.05;
   }

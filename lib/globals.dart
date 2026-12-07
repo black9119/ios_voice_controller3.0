@@ -228,6 +228,13 @@ class Globals {
     <String>['ll_f8312', '女声 · 真声级'],
   ];
 
+  /// 是否启用系统 VPIO（VoiceProcessingIO）。
+  ///
+  /// 关：Zego 自己的播放正常出声，但没有硬件回声消除；
+  /// 开：有 AEC，但真机上 VPIO 会独占 I/O，Zego 播放虽然 Playing 却一声不响。
+  /// 先关掉保证"能听见对方"，回声另行处理。
+  static const bool vpioEnabled = false;
+
   /// 这个音色是不是走 LLVC（原生按前缀选引擎，Dart 侧只用来分组显示）
   static bool isLlvc(String id) => id.startsWith('ll_');
 

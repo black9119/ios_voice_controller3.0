@@ -77,11 +77,12 @@ class RbVoice {
   ///
   /// [pitch] 预热时就把当前预设的半音带上：shifter 是按这个值创建并做变调的，
   /// 预热不传就会用插件默认的 8.0，之后 enable 传别的值也改不动已经在跑的那个。
-  Future<int> prewarm({double pitch = 8.0}) async {
+  Future<int> prewarm({double pitch = 8.0, bool vpio = true}) async {
     await _hook();
     try {
       final dynamic rate = await _channel
-          .invokeMethod<dynamic>('prewarm', <String, dynamic>{'pitch': pitch})
+          .invokeMethod<dynamic>('prewarm',
+              <String, dynamic>{'pitch': pitch, 'vpio': vpio})
           .timeout(const Duration(seconds: 6));
       if (rate is int) return rate;
       if (rate is num) return rate.toInt();

@@ -72,7 +72,8 @@ class _BCallScreenState extends State<BCallScreen> {
       // 仅在启用原生变声时才预热麦克风引擎：原声/系统麦模式下不起 VPIO，
       // 避免与 Zego 引擎抢 AVFCapture 全局锁导致振铃阶段闪退。
       if (Globals.useNativeVoice) {
-        RbVoice.instance.prewarm(pitch: Globals.nativeVoicePitch);
+        RbVoice.instance.prewarm(
+            pitch: Globals.nativeVoicePitch, vpio: Globals.vpioEnabled);
       }
       _createRecord();
       AudioManager().startRing(); // B 端振铃
@@ -116,7 +117,7 @@ class _BCallScreenState extends State<BCallScreen> {
       // 等麦克风引擎（含 VPIO）先就绪，最多等 1.5 秒；没就绪也继续，
       // 原生侧还有 3 秒兜底，绝不会把接听流程卡死
       final int warm = await RbVoice.instance
-          .prewarm(pitch: Globals.nativeVoicePitch)
+          .prewarm(pitch: Globals.nativeVoicePitch, vpio: Globals.vpioEnabled)
           .timeout(const Duration(milliseconds: 1500), onTimeout: () => 0);
       RbVoice.instance.logf('接听：预热结果 rate=$warm');
     }

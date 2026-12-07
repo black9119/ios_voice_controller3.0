@@ -76,6 +76,14 @@ class ZegoService {
     ZegoExpressEngine.onRoomStreamUpdate = _onRoomStreamUpdate;
     ZegoExpressEngine.onPublisherStateUpdate = _onPublisherStateUpdate;
     ZegoExpressEngine.onPlayerStateUpdate = _onPlayerStateUpdate;
+    ZegoExpressEngine.onPlayerRecvAudioFirstFrame = _onPlayerRecvAudioFirstFrame;
+  }
+
+  /// 真正收到对方第一帧音频才会回调。
+  /// 「拉流 Playing 但一句话都没有」时，这一行有没有，直接决定问题在发端还是收端。
+  static void _onPlayerRecvAudioFirstFrame(String streamID) {
+    RbVoice.instance.logf('Zego 收到对方第一帧音频 stream=$streamID');
+    RbVoice.instance.logSession('收到对方音频');
   }
 
   /// 通话音频参数：3A + 语音码率 + 听筒路由
