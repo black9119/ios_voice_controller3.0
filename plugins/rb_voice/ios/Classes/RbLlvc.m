@@ -72,6 +72,10 @@ typedef struct rb_llvc {
   int ringR;
   float gain;
   int ready;
+  // 性能统计（给插件定期打日志用，判断 A12 到底跑不跑得赢实时）
+  double costSum;
+  double maxCost;
+  int blocks;
 } rb_llvc;
 
 // ---------------- 重采样滤波器 ----------------
@@ -337,7 +341,12 @@ int rb_llvc_process(rb_llvc *ctx, const float *in48, int frames, float *out48, i
           int keep = ctx->b16N - LL_CHUNK;
           if (keep > 0) memmove(ctx->b16, ctx->b16 + LL_CHUNK, (size_t)keep * sizeof(float));
           ctx->b16N = keep;
+          CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
           if (ll_run(ctx)) emit_chunk(ctx);
+          double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+          ctx->costSum += ms;
+          if (ms > ctx->maxCost) ctx->maxCost = ms;
+          ctx->blocks++;
         }
       }
     }
@@ -356,6 +365,20 @@ int rb_llvc_process(rb_llvc *ctx, const float *in48, int frames, float *out48, i
     ctx->ringR = 0;
   }
   return m;
+}
+
+void rb_llvc_stats(rb_llvc *ctx, double *avgMs, double *maxMs, int *blocks) {
+  if (!ctx) return;
+  if (blocks) *blocks = ctx->blocks;
+  if (maxMs) *maxMs = ctx->maxCost;
+  if (avgMs) *avgMs = ctx->blocks > 0 ? ctx->costSum / (double)ctx->blocks : 0.0;
+}
+
+void rb_llvc_reset_stats(rb_llvc *ctx) {
+  if (!ctx) return;
+  ctx->costSum = 0.0;
+  ctx->maxCost = 0.0;
+  ctx->blocks = 0;
 }
 
 void rb_llvc_destroy(rb_llvc *ctx) {

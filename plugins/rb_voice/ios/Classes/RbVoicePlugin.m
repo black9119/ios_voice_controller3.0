@@ -108,6 +108,8 @@ static void rb_log_footprint(NSString *tag) {
   BOOL _llvcReady;
   /// 预灌完成标记：没攒够缓冲前只喂不吃，避免一上来就断
   BOOL _llvcPrimed;
+  /// 上次打性能日志时的块数，每 128 块（约 3.3 秒）打一次
+  int _llvcLoggedBlocks;
   NSString *_voice;
   NSString *_modelsDir;
   dispatch_queue_t _rvcQueue;
@@ -320,6 +322,7 @@ static void rb_log_footprint(NSString *tag) {
       _llvc = rb_llvc_create(path.UTF8String);
       _llvcReady = (_llvc && rb_llvc_is_ready(_llvc)) ? YES : NO;
       _llvcPrimed = NO;
+      _llvcLoggedBlocks = 0;
       rb_log_footprint([NSString stringWithFormat:@"装载LLVC %@ 后", v]);
       rb_flog(@"LLVC 音色 %@ 装载结果=%d", _voice, (int)_llvcReady);
       return;
@@ -752,6 +755,22 @@ static void rb_log_footprint(NSString *tag) {
       _rvcBlocks = 0;
     }
     if (outN <= 0) continue;
+
+    // LLVC 的单块耗时单独记一笔：一块只有 26ms 音频，RTF>1 就是 A12 算不过来，
+    // 用户那头直接听成断续。每 128 块（约 3.3 秒）报一次。
+    if (_llvcReady && _llvc) {
+      double avgMs = 0, maxMs = 0;
+      int blocks = 0;
+      @synchronized(self) {
+        rb_llvc_stats(_llvc, &avgMs, &maxMs, &blocks);
+      }
+      if (blocks >= _llvcLoggedBlocks + 128) {
+        _llvcLoggedBlocks = blocks;
+        rb_flog(@"LLVC 路径 块数=%d 平均%.1fms 峰值%.1fms /26ms块 RTF=%.2f 缓冲=%.0fms",
+                blocks, avgMs, maxMs, avgMs / 26.0, rb_llvc_pending(_llvc) / 48.0);
+        rb_log_footprint(@"LLVC推理中");
+      }
+    }
 
     // 切成 20ms 帧回吐，Zego 自定义采集就是这个粒度
     int off = 0;

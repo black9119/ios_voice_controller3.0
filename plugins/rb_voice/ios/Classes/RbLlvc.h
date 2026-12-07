@@ -41,6 +41,10 @@ int rb_llvc_process(rb_llvc *ctx, const float *in48, int frames, float *out48, i
 /// 环形缓冲里还有多少 48k 样本可读
 int rb_llvc_pending(rb_llvc *ctx);
 
+/// 单块推理耗时统计（毫秒）。blocks=已跑块数，maxMs=历史峰值。
+void rb_llvc_stats(rb_llvc *ctx, double *avgMs, double *maxMs, int *blocks);
+void rb_llvc_reset_stats(rb_llvc *ctx);
+
 /// 还没凑满一块的 16k 样本数（输入停止后上层据此触发 flush）
 int rb_llvc_partial(rb_llvc *ctx);
 
