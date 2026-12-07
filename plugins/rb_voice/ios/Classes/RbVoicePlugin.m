@@ -86,6 +86,7 @@ static void rb_log_footprint(NSString *tag) {
 }
 
 @interface RbVoicePlugin ()
+- (void)handleFloats:(const float *)src frames:(int)frames;
 - (BOOL)startEngineWithSessionSetup:(BOOL)doSessionSetup;
 - (void)teardownEngineKeepModel;
 @end
@@ -945,6 +946,26 @@ static void rb_log_footprint(NSString *tag) {
   if (frames <= 0) return;
   if (!buffer.floatChannelData) return;
   const float *src = buffer.floatChannelData[0];
+
+  // iOS 12 的输入节点不理 bufferSize，一次就丢 4800 帧（100ms）过来；
+  // 而 WSOLA / RVC / LLVC 的内部缓冲都按 20ms 以内设计。直接把 4800 帧
+  // 塞进 rb_wsola_process 会踩坏它的内部缓冲——真机崩溃现场就是这个：
+  //   Thread 30 Crashed，rb_voice +51388 / +53652 / +53792，
+  //   上层是 AVFAudio 的 RealtimeMessenger.mServiceQueue，SIGSEGV。
+  // 统一在入口切成 ≤960 帧（20ms @48k）再往下走，三条路径都受益。
+  const int kChunk = 960;
+  if (frames <= kChunk) {
+    [self handleFloats:src frames:frames];
+    return;
+  }
+  for (int off = 0; off < frames; off += kChunk) {
+    int n = frames - off;
+    if (n > kChunk) n = kChunk;
+    [self handleFloats:src + off frames:n];
+  }
+}
+
+- (void)handleFloats:(const float *)src frames:(int)frames {
 
   // 采集电平观测：太低对面听不见，太高 LLVC 会被压出电音。每 3 秒报一次均值。
   {
