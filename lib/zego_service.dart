@@ -343,6 +343,16 @@ class ZegoService {
       await ZegoExpressEngine.instance.startPublishingStream(streamId);
       _publishing = true;
       RbVoice.instance.logf('Zego: 推流已开始 $streamId');
+      // Zego 在起播放/推流那一瞬间会自己配一次音频会话，很容易把我们刚设好的
+      // PlayAndRecord 顶成 SoloAmbient（A 端 iOS 12 就是这样，接起后 1 秒整个
+      // 变成 SoloAmbient，采集和输出同时死）。这里在几个关键节点各校正一次，
+      // 次数少、间隔开，不会和 Zego 形成互拆。
+      for (final int ms in <int>[600, 1500, 3000]) {
+        Future<void>.delayed(Duration(milliseconds: ms), () {
+          if (!_publishing || _userId.isEmpty) return;
+          RbVoice.instance.reassertSession();
+        });
+      }
       debugPrint('[Zego] 开始推流 $streamId');
       await _reapplyVoice();
 

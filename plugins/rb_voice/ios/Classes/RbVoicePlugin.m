@@ -135,6 +135,7 @@ static void rb_log_footprint(NSString *tag) {
   int _sidPending;                 // 已排进播放器还没播完的帧数，用来兜住积压
   dispatch_source_t _sessionWatch;  // 会话看门狗：别人把会话切走就抢回来
   int _engineRestartFails;          // 引擎连续拉不起来次数（超过就整体重建）
+  NSTimeInterval _lastRepairAt;     // 上次抢回会话的时间（做指数退避）
   int _sessionFixCount;
   NSString *_voice;
   NSString *_modelsDir;
@@ -646,11 +647,34 @@ static void rb_log_footprint(NSString *tag) {
   AVAudioSession *session = [AVAudioSession sharedInstance];
   BOOL ok = [session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord];
   if (!ok) {
-    // 只记录，不抢。Zego 播放远端流时会自己配一次会话，我们这边再 setCategory/
-    // setActive 就是和它对着改，两边的 IO 反复被拆掉重建，最后谁也发不出声。
-    _sessionFixCount++;
-    rb_flog(@"会话被外部改成 category=%@ mode=%@ 路由=%@ 音量=%.2f（已记录，不再抢回）",
-            session.category, session.mode, [self routeDescription], session.outputVolume);
+    // 上一版为了不跟 Zego 抢，把这里改成「只记录」。真机 A 端（iPhone 7 / iOS 12）
+    // 立刻暴露了后果：接起后 1 秒会话被外部打成 SoloAmbient，从此既不能录也不能
+    // 走通话输出，上行声浪和右侧声浪同时归零——两边全哑。
+    // 所以必须抢回来，但要有节制：指数退避（1/2/4/8/16s），一通电话最多 8 次，
+    // 抢完就停，避免和 Zego 形成每秒互拆的循环。
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (_sessionFixCount >= 8) {
+      static NSTimeInterval lastComplain = 0;
+      if (now - lastComplain > 10.0) {
+        lastComplain = now;
+        rb_flog(@"会话仍是 %@，已抢回 8 次，停止再抢（避免和 Zego 互拆）", session.category);
+      }
+    } else {
+      int shift = _sessionFixCount < 4 ? _sessionFixCount : 4;
+      NSTimeInterval backoff = (NSTimeInterval)(1 << shift);
+      if (_lastRepairAt <= 0 || now - _lastRepairAt >= backoff) {
+        _lastRepairAt = now;
+        _sessionFixCount++;
+        rb_flog(@"会话被外部改成 %@ mode=%@ 路由=%@ → 抢回 PlayAndRecord（第%d次）",
+                session.category, session.mode, [self routeDescription], _sessionFixCount);
+        [self applySessionCategory];
+        if (_selfPlayer) [_selfPlayer play];
+      }
+    }
+  } else if (_sessionFixCount > 0) {
+    rb_flog(@"会话已恢复 PlayAndRecord（本轮共抢回 %d 次）", _sessionFixCount);
+    _sessionFixCount = 0;
+    _lastRepairAt = 0;
   }
   // 会话被关过之后我们的引擎也会停，顺手拉起来，否则耳返一直哑着。
   // 真机 11:08 的日志：路由从 44.1k 切到 48k 后，旧引擎的格式失效，
