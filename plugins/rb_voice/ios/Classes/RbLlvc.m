@@ -234,7 +234,9 @@ rb_llvc *rb_llvc_create(const char *modelPath) {
   res_init();
   rb_llvc *c = (rb_llvc *)calloc(1, sizeof(rb_llvc));
   if (!c) return NULL;
-  c->gain = 1.18f;
+  // 1.30：模型流式输出比离线参考低 2.5dB（实测 -29.2 vs -26.7 dBFS），
+  // 这个增益正好把电平补回来，输出响度和输入齐平。
+  c->gain = 1.30f;
   c->ring = (float *)calloc(LL_RING, sizeof(float));
   c->chunkIn = (float *)calloc(LL_CHUNK, sizeof(float));
   c->chunkOut = (float *)calloc(LL_CHUNK, sizeof(float));
