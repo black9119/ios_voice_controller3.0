@@ -128,6 +128,8 @@ static void rb_log_footprint(NSString *tag) {
   BOOL _sidetoneOn;
   float _sidetoneVolume;
   int _sidPending;                 // 已排进播放器还没播完的帧数，用来兜住积压
+  dispatch_source_t _sessionWatch;  // 会话看门狗：别人把会话切走就抢回来
+  int _sessionFixCount;
   NSString *_voice;
   NSString *_modelsDir;
   dispatch_queue_t _rvcQueue;
@@ -271,6 +273,20 @@ static void rb_log_footprint(NSString *tag) {
       dispatch_async(dispatch_get_main_queue(), ^{
         result(nil);
       });
+    });
+  } else if ([call.method isEqualToString:@"reassertSession"]) {
+    // 停铃声/第三方播放器刚把会话关掉时立刻抢回来，比等看门狗快一秒
+    dispatch_async(_engineQueue, ^{
+      [self applySessionCategory];
+      if (self->_engine && !self->_engine.isRunning) {
+        NSError *e = nil;
+        [self->_engine startAndReturnError:&e];
+        if (self->_selfPlayer) [self->_selfPlayer play];
+      }
+      rb_flog(@"reassertSession：category=%@ 路由=%@ 采样率=%.0f",
+              [AVAudioSession sharedInstance].category, [self routeDescription],
+              [AVAudioSession sharedInstance].sampleRate);
+      dispatch_async(dispatch_get_main_queue(), ^{ result(nil); });
     });
   } else if ([call.method isEqualToString:@"setSidetone"]) {
     NSNumber *on = nil;
@@ -488,6 +504,73 @@ static void rb_log_footprint(NSString *tag) {
   }
 }
 
+/// 会话采样率不是 48000 就重启一次会话换回来。
+/// 采集链路（尤其 LLVC 的 48k↔16k 重采样）是按 48k 写死的，跑在 44.1k 上
+/// 音色会整体降 1.4 个半音，20ms 一帧也会变成 21.8ms。
+/// 只在起引擎前调用（Zego 还没推流），不会打断正在进行的通话。
+- (void)force48kIfNeeded {
+  AVAudioSession *session = [AVAudioSession sharedInstance];
+  double sr = session.sampleRate;
+  if (sr > 47000.0 && sr < 49000.0) return;
+  NSError *err = nil;
+  rb_flog(@"会话采样率 %.0f 不是 48000，重启会话换回 48k", sr);
+  [session setActive:NO
+         withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+               error:&err];
+  [session setPreferredSampleRate:48000.0 error:nil];
+  [self applySessionCategory];
+  rb_flog(@"换频后会话采样率 %.0f", session.sampleRate);
+}
+
+- (NSString *)routeDescription {
+  AVAudioSessionRouteDescription *rd = [AVAudioSession sharedInstance].currentRoute;
+  NSMutableArray *outs = [NSMutableArray array];
+  for (AVAudioSessionPortDescription *p in rd.outputs) {
+    [outs addObject:[NSString stringWithFormat:@"%@(%@)", p.portType, p.portName]];
+  }
+  return [outs componentsJoinedByString:@","];
+}
+
+/// 会话看门狗。
+/// 真机日志：接听时 audioplayers 停掉铃声后，它会把自己的音频会话关掉，
+/// 整个 App 掉回默认的 SoloAmbient/扬声器/音量0.4——Zego 的播放和我们的
+/// 耳返同时变成哑巴（拉流 Playing、首帧到了，就是没声）。
+/// 所以每秒 Check 一次：category 只要不是 PlayAndRecord 就抢回来。
+- (void)startSessionWatch {
+  if (_sessionWatch) return;
+  _sessionWatch = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _engineQueue);
+  if (!_sessionWatch) return;
+  dispatch_source_set_timer(_sessionWatch,
+                            dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
+                            1 * NSEC_PER_SEC,
+                            200 * NSEC_PER_MSEC);
+  __weak RbVoicePlugin *weakSelf = self;
+  dispatch_source_set_event_handler(_sessionWatch, ^{
+    [weakSelf checkSession];
+  });
+  dispatch_resume(_sessionWatch);
+}
+
+- (void)checkSession {
+  if (!_running) return;
+  AVAudioSession *session = [AVAudioSession sharedInstance];
+  BOOL ok = [session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord];
+  if (!ok) {
+    _sessionFixCount++;
+    rb_flog(@"会话被切走（category=%@ mode=%@ 路由=%@ 音量=%.2f），第%d次抢回 PlayAndRecord",
+            session.category, session.mode, [self routeDescription], session.outputVolume,
+            _sessionFixCount);
+    [self applySessionCategory];
+  }
+  // 会话被关过之后我们的引擎也会停，顺手拉起来，否则耳返一直哑着
+  if (_engine && !_engine.isRunning) {
+    NSError *err = nil;
+    [_engine startAndReturnError:&err];
+    rb_flog(@"引擎被停过，重新拉起%@", err ? [@"：" stringByAppendingString:err.localizedDescription] : @"成功");
+    if (_selfPlayer) [_selfPlayer play];
+  }
+}
+
 - (BOOL)startEngine {
   if (_running && _engine) {
     // 预热已经起好引擎：这里只做音调同步，不能再 setActive —— Zego 此刻正在
@@ -505,6 +588,7 @@ static void rb_log_footprint(NSString *tag) {
   rb_log_footprint(@"起引擎前");
   NSError *err = nil;
   [self applySessionCategory];
+  [self force48kIfNeeded];
 
   _engine = [[AVAudioEngine alloc] init];
   if (!_engine) return NO;
@@ -621,6 +705,7 @@ static void rb_log_footprint(NSString *tag) {
     [_selfPlayer play];
   }
   rb_flog(@"引擎启动完成 rate=%d 耳返=%@", _sampleRate, _sidetoneOn ? @"开" : @"关");
+  [self startSessionWatch];
   rb_log_footprint(@"起引擎后");
   return YES;
 }
@@ -967,6 +1052,10 @@ static void rb_log_footprint(NSString *tag) {
 
 - (void)stopEngine {
   rb_flog(@"stopEngine 开始");
+  if (_sessionWatch) {
+    dispatch_source_cancel(_sessionWatch);
+    _sessionWatch = nil;
+  }
   if (_selfPlayer) {
     @try {
       [_selfPlayer stop];

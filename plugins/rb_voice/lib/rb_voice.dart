@@ -171,6 +171,17 @@ class RbVoice {
     } catch (_) {}
   }
 
+  /// 立刻把音频会话抢回 PlayAndRecord/VoiceChat。
+  ///
+  /// 铃声走的是 audioplayers，它 stop 的时候会把自己那套会话关掉，
+  /// 整个 App 会掉回 SoloAmbient，Zego 的播放和耳返同时哑掉。
+  /// 接听流程里停完铃声马上调一次，剩下交给原生看门狗兜。
+  Future<void> reassertSession() async {
+    try {
+      await _channel.invokeMethod<void>('reassertSession');
+    } catch (_) {}
+  }
+
   /// 开/关耳返：把自己的变声结果在本机放出来听。
   ///
   /// 走的是采集引擎自己的播放节点，和 Zego 的远端播放是两条独立通路，
