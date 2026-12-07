@@ -192,6 +192,29 @@ class ZegoService {
     _instance.onPublishState?.call(streamID, state, errorCode);
   }
 
+  /// 远端声浪：0 = 收到的是静音，>0 = 对方真的在说话。
+  /// 「听不到对方」到底是链路没数据还是播放没出声，这条能直接分开。
+  static void _startLevelMonitor() {
+    if (_levelOn) return;
+    _levelOn = true;
+    try {
+      ZegoExpressEngine.onRemoteSoundLevelUpdate = (Map<String, double> levels) {
+        if (levels.isEmpty) return;
+        final MapEntry<String, double> kv = levels.entries.first;
+        final int now = DateTime.now().millisecondsSinceEpoch;
+        if (now - _lastLevelLog < 2000) return;
+        _lastLevelLog = now;
+        RbVoice.instance.logf(
+            '右侧声浪 ${kv.key}=${kv.value.toStringAsFixed(1)}（0 表示收到的是静音）');
+      };
+      ZegoExpressEngine.instance
+          .startSoundLevelMonitor(config: ZegoSoundLevelConfig(200, false));
+      RbVoice.instance.logf('Zego 声浪监测已开启');
+    } catch (e) {
+      RbVoice.instance.logf('声浪监测启动失败: $e');
+    }
+  }
+
   static void _onPlayerStateUpdate(
     String streamID,
     ZegoPlayerState state,
@@ -203,6 +226,9 @@ class ZegoService {
     _instance.onPlayState?.call(streamID, state, errorCode);
   }
 
+  static bool _levelOn = false;
+  static int _lastLevelLog = 0;
+
   Future<void> _play(String streamId) async {
     if (streamId.isEmpty) return;
     if (_playingStreams.contains(streamId)) return;
@@ -212,6 +238,7 @@ class ZegoService {
       await Future<void>.delayed(const Duration(milliseconds: 200));
       // 不传 canvas：只放音频，不建视频视图
       await ZegoExpressEngine.instance.startPlayingStream(streamId);
+      _startLevelMonitor();
       // 播放音量留出余量，避免扬声器过响被自己的麦克风收回去
       await ZegoExpressEngine.instance.setPlayVolume(streamId, 80);
       debugPrint('[Zego] 开始拉流 $streamId');
@@ -384,6 +411,9 @@ class ZegoService {
         pitch: Globals.nativeVoicePitch,
         voice: Globals.voiceModel,
       );
+      // 耳返状态跟着全局开关走：上一通开着的，这一通接着开
+      await RbVoice.instance.setSidetone(
+          on: Globals.sidetoneEnabled, volume: Globals.sidetoneVolume);
       if (_nativeSampleRate <= 0) {
         // 自己的采集没起来，回退 Zego 自带麦克风，至少能通话
         _customCapture = false;
@@ -396,11 +426,15 @@ class ZegoService {
         await ZegoExpressEngine.instance.muteMicrophone(false);
         return;
       }
-      await ZegoExpressEngine.instance.enableCustomAudioIO(
-        true,
-        ZegoCustomAudioConfig(ZegoAudioSourceType.Custom),
-        channel: ZegoPublishChannel.Main,
-      );
+      // 关键：这里必须用 setAudioSource，不能用 enableCustomAudioIO。
+      // enableCustomAudioIO 是「自定义采集 + 自定义渲染」整套接管：SDK 同时关掉
+      // 自己的播放，必须由我们调 fetchCustomAudioRenderPCMData 拉远端数据再自己播。
+      // 我们从来没拉过，所以对方的声音在 SDK 里就断了——流是 Playing、首帧也到了，
+      // 就是一声不出（真机 09:43 日志：收到对方第一帧音频 + 路由听筒 + 音量 1.00）。
+      // setAudioSource(Custom) 只换采集源，渲染仍由 SDK 负责，对方的声音正常播。
+      final int srcRet =
+          await ZegoExpressEngine.instance.setAudioSource(ZegoAudioSourceType.Custom);
+      RbVoice.instance.logf('Zego 采集源设为自定义（内部渲染保留）ret=$srcRet');
       _customCapture = true;
       debugPrint('[RbVoice] 采集启动 rate=$_nativeSampleRate voice=${Globals.voiceModel}');
     } catch (e) {
@@ -434,14 +468,19 @@ class ZegoService {
     _customCapture = false;
     try {
       await RbVoice.instance.stop();
-      await ZegoExpressEngine.instance.enableCustomAudioIO(
-        false,
-        ZegoCustomAudioConfig(ZegoAudioSourceType.Custom),
-        channel: ZegoPublishChannel.Main,
-      );
+      await ZegoExpressEngine.instance
+          .setAudioSource(ZegoAudioSourceType.Microphone);
     } catch (e) {
       debugPrint('[RbVoice] 采集关闭失败: $e');
     }
+  }
+
+  /// 开/关耳返：B 端一边听对方，一边听自己变声后的效果
+  Future<void> setSidetone(bool on, {double? volume}) async {
+    Globals.sidetoneEnabled = on;
+    if (volume != null) Globals.sidetoneVolume = volume;
+    await RbVoice.instance
+        .setSidetone(on: on, volume: Globals.sidetoneVolume);
   }
 
   /// 实时改音调：正值升调（偏女），负值降调（偏男），0 为原声

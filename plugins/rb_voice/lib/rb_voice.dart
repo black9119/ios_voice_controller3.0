@@ -171,6 +171,21 @@ class RbVoice {
     } catch (_) {}
   }
 
+  /// 开/关耳返：把自己的变声结果在本机放出来听。
+  ///
+  /// 走的是采集引擎自己的播放节点，和 Zego 的远端播放是两条独立通路，
+  /// 所以能同时听到对方的声音和自己的变声效果。
+  /// 外放时容易形成"麦克风收回音箱"的回授啸叫，测试建议戴耳机。
+  Future<void> setSidetone({bool on = false, double volume = 0.6}) async {
+    await _hook();
+    try {
+      await _channel.invokeMethod<void>('setSidetone', <String, dynamic>{
+        'on': on,
+        'volume': volume,
+      });
+    } catch (_) {}
+  }
+
   Future<void> stop() async {
     try {
       await _channel.invokeMethod<void>('stop');

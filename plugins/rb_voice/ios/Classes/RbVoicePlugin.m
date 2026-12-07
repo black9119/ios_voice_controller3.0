@@ -121,6 +121,13 @@ static void rb_log_footprint(NSString *tag) {
   double _agcGain;
   /// 是否启用系统 VPIO（AEC）。关掉就等于放弃回声消除，但能换回正常播放。
   BOOL _vpioWanted;
+
+  // ---- 耳返：把处理完(变声后)的 PCM 直接在本机播出来 ----
+  AVAudioPlayerNode *_selfPlayer;   // 自己的变声结果
+  AVAudioFormat *_playFmt;
+  BOOL _sidetoneOn;
+  float _sidetoneVolume;
+  int _sidPending;                 // 已排进播放器还没播完的帧数，用来兜住积压
   NSString *_voice;
   NSString *_modelsDir;
   dispatch_queue_t _rvcQueue;
@@ -264,6 +271,29 @@ static void rb_log_footprint(NSString *tag) {
       dispatch_async(dispatch_get_main_queue(), ^{
         result(nil);
       });
+    });
+  } else if ([call.method isEqualToString:@"setSidetone"]) {
+    NSNumber *on = nil;
+    NSNumber *vol = nil;
+    if ([call.arguments isKindOfClass:[NSDictionary class]]) {
+      on = ((NSDictionary *)call.arguments)[@"on"];
+      vol = ((NSDictionary *)call.arguments)[@"volume"];
+    }
+    if (on) _sidetoneOn = on.boolValue;
+    if ([vol isKindOfClass:[NSNumber class]]) {
+      float v = vol.floatValue;
+      if (v < 0) v = 0;
+      if (v > 1.5f) v = 1.5f;
+      _sidetoneVolume = v;
+    }
+    __weak RbVoicePlugin *weakSelf = self;
+    dispatch_async(_engineQueue, ^{
+      RbVoicePlugin *st = weakSelf;
+      if (!st) { dispatch_async(dispatch_get_main_queue(), ^{ result(nil); }); return; }
+      if (st->_selfPlayer) st->_selfPlayer.volume = st->_sidetoneVolume;
+      rb_flog(@"耳返 %@ 音量=%.2f（开着外放容易啸叫，戴耳机最稳）",
+              st->_sidetoneOn ? @"开" : @"关", st->_sidetoneVolume);
+      dispatch_async(dispatch_get_main_queue(), ^{ result(nil); });
     });
   } else if ([call.method isEqualToString:@"prewarm"]) {
     // 进通话页先把麦克风引擎（含 VPIO）起好。
@@ -543,6 +573,24 @@ static void rb_log_footprint(NSString *tag) {
   _out16 = (int16_t *)calloc((size_t)_cap, sizeof(int16_t));
   _nsBuf = (float *)calloc((size_t)_cap, sizeof(float));
 
+  // 耳返通道：把变声后的 PCM 从本机扬声器/听筒放出来。
+  // 单独挂一个 player node 进 mainMixer，和采集共用同一个 engine，
+  // 不额外占用一套 I/O。
+  if (!_playFmt) {
+    _playFmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:fmt.sampleRate
+                                                             channels:1];
+  }
+  if (!_playFmt) {
+    _engine = nil;
+    return NO;
+  }
+  if (!_selfPlayer) {
+    _selfPlayer = [[AVAudioPlayerNode alloc] init];
+    [_engine attachNode:_selfPlayer];
+    [_engine connect:_selfPlayer to:_engine.mainMixerNode format:_playFmt];
+    _selfPlayer.volume = _sidetoneVolume;
+  }
+
   __weak RbVoicePlugin *weakSelf = self;
   [input installTapOnBus:0
                bufferSize:480
@@ -569,7 +617,10 @@ static void rb_log_footprint(NSString *tag) {
     }
     return NO;
   }
-  rb_flog(@"引擎启动完成 rate=%d", _sampleRate);
+  if (_selfPlayer) {
+    [_selfPlayer play];
+  }
+  rb_flog(@"引擎启动完成 rate=%d 耳返=%@", _sampleRate, _sidetoneOn ? @"开" : @"关");
   rb_log_footprint(@"起引擎后");
   return YES;
 }
@@ -602,6 +653,27 @@ static void rb_log_footprint(NSString *tag) {
     if (v < -0.99f) v = -0.99f;
     dst[i] = v;
   }
+}
+
+// ---------------- 耳返 ----------------
+
+/// 把一帧变声后的 PCM 排进本地播放器。
+/// 只在用户开了耳返时执行；积压超过 250ms 就丢掉这一帧，宁可少一段也不越拖越久。
+- (void)feedSidetone:(const int16_t *)pcm count:(int)n {
+  if (!_sidetoneOn || !_selfPlayer || !_playFmt || n <= 0) return;
+  if (_sidPending > _sampleRate / 4) return;
+  AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_playFmt
+                                                        frameCapacity:(AVAudioFrameCount)n];
+  if (!buf || !buf.floatChannelData) return;
+  buf.frameLength = (AVAudioFrameCount)n;
+  float *dst = buf.floatChannelData[0];
+  for (int i = 0; i < n; i++) dst[i] = (float)pcm[i] / 32768.0f;
+  _sidPending += n;
+  __weak RbVoicePlugin *weakSelf = self;
+  [_selfPlayer scheduleBuffer:buf completionHandler:^{
+    RbVoicePlugin *st = weakSelf;
+    if (st) st->_sidPending -= n;
+  }];
 }
 
 // ---------------- 采集回调 ----------------
@@ -698,6 +770,8 @@ static void rb_log_footprint(NSString *tag) {
     _wsolaMaxMs = 0;
   }
   if (outFrames <= 0) return;
+
+  [self feedSidetone:_out16 count:outFrames];
 
   NSData *payload = [NSData dataWithBytes:_out16
                                    length:(NSUInteger)outFrames * sizeof(int16_t)];
@@ -876,6 +950,7 @@ static void rb_log_footprint(NSString *tag) {
         if (v < -0.999f) v = -0.999f;
         pcm[i] = (int16_t)(v * 32767.0f);
       }
+      [self feedSidetone:pcm count:take];
       NSData *payload = [NSData dataWithBytes:pcm
                                        length:(NSUInteger)take * sizeof(int16_t)];
       FlutterMethodChannel *ch = _channel;
@@ -892,6 +967,14 @@ static void rb_log_footprint(NSString *tag) {
 
 - (void)stopEngine {
   rb_flog(@"stopEngine 开始");
+  if (_selfPlayer) {
+    @try {
+      [_selfPlayer stop];
+    } @catch (NSException *e) {
+    }
+    _selfPlayer = nil;
+  }
+  _sidPending = 0;
   if (_engine) {
     @try {
       [_engine.inputNode removeTapOnBus:0];

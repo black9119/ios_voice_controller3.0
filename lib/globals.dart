@@ -235,6 +235,13 @@ class Globals {
   /// 先关掉保证"能听见对方"，回声另行处理。
   static const bool vpioEnabled = false;
 
+  /// 耳返：通话中把自己变声后的声音放给自己听（对方的声音仍然由 Zego 播）。
+  /// 默认关闭——外放时会啸叫，要么戴耳机再开，要么就一直关着。
+  static bool sidetoneEnabled = false;
+
+  /// 耳返音量（0~1.5）
+  static double sidetoneVolume = 0.6;
+
   /// 这个音色是不是走 LLVC（原生按前缀选引擎，Dart 侧只用来分组显示）
   static bool isLlvc(String id) => id.startsWith('ll_');
 
