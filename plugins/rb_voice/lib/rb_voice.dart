@@ -30,6 +30,12 @@ class RbVoice {
   }
 
   /// 打内存占用（判断是否被系统 jetsam 杀掉）
+  /// 打一份音频会话现场：category/mode/采样率/输出音量/当前路由。
+  /// 「对方没声音」到底是没拉到流还是播放被掐，这条一出来就能定性。
+  void logSession(String tag) {
+    _channel.invokeMethod<void>('logSession', tag).catchError((Object _) => null);
+  }
+
   void logFootprint(String tag) {
     _channel.invokeMethod<void>('logFootprint', tag).catchError((Object _) => null);
   }

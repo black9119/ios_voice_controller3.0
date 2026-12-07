@@ -162,6 +162,17 @@ static void rb_log_footprint(NSString *tag) {
   if ([call.method isEqualToString:@"log"]) {
     rb_flog(@"[Dart] %@", [call.arguments description]);
     result(nil);
+  } else if ([call.method isEqualToString:@"logSession"]) {
+    AVAudioSession *ses = [AVAudioSession sharedInstance];
+    AVAudioSessionRouteDescription *rd = [ses currentRoute];
+    NSMutableString *outs = [NSMutableString string];
+    for (AVAudioSessionPortDescription *p in rd.outputs) {
+      [outs appendFormat:@"%@(%@) ", p.portType, p.portName];
+    }
+    rb_flog(@"%@ 音频会话 category=%@ mode=%@ 采样率=%.0f 输出音量=%.2f 路由=[%@]",
+            [call.arguments description] ?: @"",
+            ses.category, ses.mode, ses.sampleRate, ses.outputVolume, outs);
+    result(nil);
   } else if ([call.method isEqualToString:@"logFootprint"]) {
     rb_log_footprint([call.arguments description] ?: @"手动");
     result(nil);

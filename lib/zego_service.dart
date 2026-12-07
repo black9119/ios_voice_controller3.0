@@ -278,6 +278,7 @@ class ZegoService {
         Future<void>.delayed(Duration(milliseconds: ms), () {
           RbVoice.instance.logf(
               'Zego 拉流快照(+${ms}ms) 已拉=[${_playingStreams.join(',')}] 推流=$_publishing');
+          RbVoice.instance.logSession('拉流快照+${ms}ms');
         });
       }
       // 兜底：3 秒还没拉到任何流，就按固定对端 id 主动拉一次
