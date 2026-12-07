@@ -152,6 +152,12 @@ class ZegoService {
     }
     if (items.isEmpty) return;
     final bool isAdd = updateType == ZegoUpdateType.Add;
+    // 真机上 debugPrint 只进控制台，拉不到；这条是判断「B 到底有没有收到 A 的流」的唯一凭据
+    final String desc = items
+        .map((Map<String, String> e) => '${e['userID']}:${e['streamID']}')
+        .join(', ');
+    RbVoice.instance.logf(
+        'Zego 房间流变更 room=$roomID add=$isAdd 共${items.length}条 [$desc] 我=${_instance._userId}');
     Future<void>.microtask(() {
       for (final Map<String, String> item in items) {
         final String streamId = item['streamID'] ?? '';
@@ -174,6 +180,7 @@ class ZegoService {
     Map<String, dynamic> extendedData,
   ) {
     debugPrint('[Zego] 推流状态 stream=$streamID state=$state error=$errorCode');
+    RbVoice.instance.logf('Zego 推流状态 stream=$streamID state=$state error=$errorCode');
     _instance.onPublishState?.call(streamID, state, errorCode);
   }
 
@@ -184,6 +191,7 @@ class ZegoService {
     Map<String, dynamic> extendedData,
   ) {
     debugPrint('[Zego] 拉流状态 stream=$streamID state=$state error=$errorCode');
+    RbVoice.instance.logf('Zego 拉流状态 stream=$streamID state=$state error=$errorCode');
     _instance.onPlayState?.call(streamID, state, errorCode);
   }
 
@@ -199,9 +207,11 @@ class ZegoService {
       // 播放音量留出余量，避免扬声器过响被自己的麦克风收回去
       await ZegoExpressEngine.instance.setPlayVolume(streamId, 80);
       debugPrint('[Zego] 开始拉流 $streamId');
+      RbVoice.instance.logf('Zego 开始拉流 $streamId');
     } catch (e) {
       _playingStreams.remove(streamId);
       debugPrint('[Zego] 拉流失败 $streamId: $e');
+      RbVoice.instance.logf('Zego 拉流失败 $streamId: $e');
     }
   }
 
@@ -210,6 +220,7 @@ class ZegoService {
     try {
       await ZegoExpressEngine.instance.stopPlayingStream(streamId);
       debugPrint('[Zego] 停止拉流 $streamId');
+      RbVoice.instance.logf('Zego 停止拉流 $streamId');
     } catch (e) {
       debugPrint('[Zego] 停止拉流失败 $streamId: $e');
     }
@@ -225,6 +236,8 @@ class ZegoService {
       user,
       config: config,
     );
+    RbVoice.instance
+        .logf('Zego 已登录房间=${Globals.zegoRoomId} 我=$userId 我的流=${Globals.zegoRoomId}_$userId');
   }
 
   /// 接听后调用：开始推本地麦克风流
@@ -258,6 +271,23 @@ class ZegoService {
       RbVoice.instance.logf('Zego: 推流已开始 $streamId');
       debugPrint('[Zego] 开始推流 $streamId');
       await _reapplyVoice();
+
+      // 接听侧自检：拉流是靠 onRoomStreamUpdate 回调触发的，一旦这个回调没来
+      // （时序/重入问题），B 就会一句都听不到 A，而界面上完全看不出异常。
+      for (final int ms in <int>[2000, 6000]) {
+        Future<void>.delayed(Duration(milliseconds: ms), () {
+          RbVoice.instance.logf(
+              'Zego 拉流快照(+${ms}ms) 已拉=[${_playingStreams.join(',')}] 推流=$_publishing');
+        });
+      }
+      // 兜底：3 秒还没拉到任何流，就按固定对端 id 主动拉一次
+      Future<void>.delayed(const Duration(seconds: 3), () {
+        if (!_publishing || _playingStreams.isNotEmpty) return;
+        final String peer = _userId == 'A_User' ? 'B_User' : 'A_User';
+        final String peerStream = '${Globals.zegoRoomId}_$peer';
+        RbVoice.instance.logf('Zego 兜底：3秒没拉到任何流，主动拉 $peerStream');
+        _play(peerStream);
+      });
     } catch (e) {
       _publishing = false;
       RbVoice.instance.logf('Zego: 推流失败 $e');
