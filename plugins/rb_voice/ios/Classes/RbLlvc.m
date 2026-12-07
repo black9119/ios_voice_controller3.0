@@ -206,7 +206,7 @@ static void emit_chunk(rb_llvc *c) {
       // 软限幅：原来直接切在 0.98，响一点的音节就是硬削波，听着"劈、刺"，
       // 也是"像变声器"的元凶之一。这里过 0.80 之后走 tanh 拐点，圆着压下来。
       {
-        const float knee = 0.80f, top = 0.98f;
+        const float knee = 0.90f, top = 0.99f;
         float av = fabsf(v);
         if (av > knee) {
           float over = (av - knee) / (top - knee);
@@ -234,7 +234,7 @@ rb_llvc *rb_llvc_create(const char *modelPath) {
   res_init();
   rb_llvc *c = (rb_llvc *)calloc(1, sizeof(rb_llvc));
   if (!c) return NULL;
-  c->gain = 1.30f;
+  c->gain = 1.18f;
   c->ring = (float *)calloc(LL_RING, sizeof(float));
   c->chunkIn = (float *)calloc(LL_CHUNK, sizeof(float));
   c->chunkOut = (float *)calloc(LL_CHUNK, sizeof(float));

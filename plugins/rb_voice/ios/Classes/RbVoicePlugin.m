@@ -9,6 +9,7 @@
 #import <Flutter/Flutter.h>
 #import <mach/mach.h>
 #include <stdarg.h>
+#include <math.h>
 #include <unistd.h>
 
 #define RB_FRAME_OUT 960 // 20ms @48k，Zego 自定义采集的标准帧长
@@ -110,6 +111,14 @@ static void rb_log_footprint(NSString *tag) {
   BOOL _llvcPrimed;
   /// 上次打性能日志时的块数，每 128 块（约 3.3 秒）打一次
   int _llvcLoggedBlocks;
+  /// 采集电平累计（每 3 秒结算一次）
+  double _inSumSq;
+  int _inN;
+  /// LLVC 输出电平累计（跟着 3.3 秒那行一起结算）
+  double _outSumSq;
+  int _outN;
+  /// LLVC 输入电平归一增益（慢速，约 2 秒时间常数）
+  double _agcGain;
   NSString *_voice;
   NSString *_modelsDir;
   dispatch_queue_t _rvcQueue;
@@ -462,13 +471,14 @@ static void rb_log_footprint(NSString *tag) {
     NSError *vpErr = nil;
     rb_flog(@"开始启用 VPIO");
     if ([input setVoiceProcessingEnabled:YES error:&vpErr]) {
-      // AGC 必须关：系统自动增益会按环境噪声不停抬/压电平，模型的输入动态
-      // 每句话都不一样，出来的音色跟着漂，听着就"假"。关掉只留 AEC。
+      // 上一版把 AGC 关掉是错的：关了之后 VPIO 不再把话筒抬到可用电平，
+      // 采集只剩底噪级的信号——对面听"没声音"，同时这点电平喂给 LLVC 会被
+      // 当成 speech 硬放大，出来就是一股电音。这里恢复系统 AGC。
       if ([input respondsToSelector:@selector(setVoiceProcessingAGCEnabled:)]) {
-        [input setVoiceProcessingAGCEnabled:NO];
-        rb_flog(@"VPIO 已启用（AEC 保留，AGC 已关闭）");
+        [input setVoiceProcessingAGCEnabled:YES];
+        rb_flog(@"VPIO 已启用（AEC + 系统 AGC 开）");
       } else {
-        rb_flog(@"VPIO 已启用（系统 AEC/AGC/NS，当前系统不支持单独关 AGC）");
+        rb_flog(@"VPIO 已启用（系统 AEC/AGC/NS 默认）");
       }
     } else if (vpErr) {
       rb_flog(@"VPIO 启用失败: %@", vpErr.localizedDescription);
@@ -542,6 +552,34 @@ static void rb_log_footprint(NSString *tag) {
   return YES;
 }
 
+// ---------------- LLVC 输入电平归一 ----------------
+
+/// LLVC 是 any-to-one，训练语料电平是固定的，喂进去的电平偏了音色就崩：
+/// 低电平会被模型硬放大成电音，高电平又被输出限幅压扁。系统 AGC 的落点
+/// 各机型各家环境都不一样，这里在进模型前再拉一次，目标 -20 dBFS。
+/// 慢速平滑（每块 5%，约 2 秒收敛），不会出抽吸感。
+- (void)normalizeForLlvc:(const float *)in count:(int)n out:(float *)dst {
+  double sq = 0.0;
+  for (int i = 0; i < n; i++) sq += (double)in[i] * (double)in[i];
+  double rms = (n > 0) ? sqrt(sq / (double)n) : 0.0;
+  // 只在"确实有人在说话"时调整：低于 -46dBFS 当静音处理，免得把底噪抬成噪音
+  if (rms > 0.005) {
+    double target = 0.10; // -20 dBFS
+    double g = target / rms;
+    if (g < 0.5) g = 0.5;
+    if (g > 5.0) g = 5.0;
+    if (_agcGain < 0.01) _agcGain = g;
+    _agcGain += (g - _agcGain) * 0.05;
+  }
+  float gg = (_agcGain > 0.01) ? (float)_agcGain : 1.0f;
+  for (int i = 0; i < n; i++) {
+    float v = in[i] * gg;
+    if (v > 0.99f) v = 0.99f;
+    if (v < -0.99f) v = -0.99f;
+    dst[i] = v;
+  }
+}
+
 // ---------------- 采集回调 ----------------
 
 - (void)handleBuffer:(AVAudioPCMBuffer *)buffer {
@@ -549,6 +587,21 @@ static void rb_log_footprint(NSString *tag) {
   if (frames <= 0) return;
   if (!buffer.floatChannelData) return;
   const float *src = buffer.floatChannelData[0];
+
+  // 采集电平观测：太低对面听不见，太高 LLVC 会被压出电音。每 3 秒报一次均值。
+  {
+    double sq = 0.0;
+    for (int i = 0; i < frames; i++) sq += (double)src[i] * (double)src[i];
+    _inSumSq += sq;
+    _inN += frames;
+    if (_inN >= 48000 * 3) {
+      double rms = sqrt(_inSumSq / (double)_inN);
+      double db = 20.0 * log10(rms > 1e-7 ? rms : 1e-7);
+      rb_flog(@"采集电平 RMS=%.1f dBFS（-45以下对面基本听不见，-12以上容易压爆）", db);
+      _inSumSq = 0.0;
+      _inN = 0;
+    }
+  }
   if (!_loggedFirstBuf) {
     _loggedFirstBuf = YES;
     BOOL viaRvc = (_rvcReady && _rvc);
@@ -587,7 +640,13 @@ static void rb_log_footprint(NSString *tag) {
   }
 
   if ((_rvcReady && _rvc) || (_llvcReady && _llvc)) {
-    [self enqueueFloats:proc count:frames];
+    if (llvcOn && _nsBuf) {
+      // LLVC 走这个：先把电平拉到 -20 dBFS 再进模型
+      [self normalizeForLlvc:proc count:frames out:_nsBuf];
+      [self enqueueFloats:_nsBuf count:frames];
+    } else {
+      [self enqueueFloats:proc count:frames];
+    }
     return;
   }
 
@@ -755,6 +814,12 @@ static void rb_log_footprint(NSString *tag) {
       _rvcBlocks = 0;
     }
     if (outN <= 0) continue;
+    {
+      double sq = 0.0;
+      for (int i = 0; i < outN; i++) sq += (double)out[i] * (double)out[i];
+      _outSumSq += sq;
+      _outN += outN;
+    }
 
     // LLVC 的单块耗时单独记一笔：一块只有 26ms 音频，RTF>1 就是 A12 算不过来，
     // 用户那头直接听成断续。每 128 块（约 3.3 秒）报一次。
@@ -766,8 +831,12 @@ static void rb_log_footprint(NSString *tag) {
       }
       if (blocks >= _llvcLoggedBlocks + 128) {
         _llvcLoggedBlocks = blocks;
-        rb_flog(@"LLVC 路径 块数=%d 平均%.1fms 峰值%.1fms /26ms块 RTF=%.2f 缓冲=%.0fms",
-                blocks, avgMs, maxMs, avgMs / 26.0, rb_llvc_pending(_llvc) / 48.0);
+        double outRms = _outN > 0 ? sqrt(_outSumSq / (double)_outN) : 0.0;
+        double outDb = 20.0 * log10(outRms > 1e-7 ? outRms : 1e-7);
+        _outSumSq = 0.0;
+        _outN = 0;
+        rb_flog(@"LLVC 路径 块数=%d 平均%.1fms 峰值%.1fms /26ms块 RTF=%.2f 缓冲=%.0fms 输出=%.1f dBFS",
+                blocks, avgMs, maxMs, avgMs / 26.0, rb_llvc_pending(_llvc) / 48.0, outDb);
         rb_log_footprint(@"LLVC推理中");
       }
     }
