@@ -355,8 +355,14 @@ static void rb_log_footprint(NSString *tag) {
 /// LLVC 模型路径解析。优先级：
 ///   1. 沙盒 Documents/rvc/<voice>.onnx         （用 AFC/文件 App 自己塞的，方便换音色不重装）
 ///   2. 沙盒 Documents/rvc/llvc_<short>_16k.onnx
-///   3. 打进安装包的 flutter_assets/assets/llvc/llvc_<short>_16k.onnx
+///   3. 包内 flutter_assets/assets/llvc/llvc_<short>_16k.onnx
 /// 音色 id 形如 ll_f8312，short 即 f8312。
+///
+/// 坑：Flutter 3.x 之后 flutter_assets 不再放 Runner.app 根目录，而是塞进
+/// Runner.app/Frameworks/App.framework/flutter_assets，mainBundle 上
+/// pathForResource:inDirectory:@"flutter_assets/…" 永远返回 nil（真机日志
+/// "LLVC 音色 ll_f8312 找不到模型文件，回退 WSOLA" 就是这个）。所以这里把
+/// 旧布局、新布局、App.framework 的 bundle 三种都试一遍，最后再全包递归兜底。
 - (NSString *)llvcModelPathForVoice:(NSString *)voice {
   NSFileManager *fm = [NSFileManager defaultManager];
   NSString *dir = [self modelsDir];
@@ -366,10 +372,39 @@ static void rb_log_footprint(NSString *tag) {
   NSString *file = [NSString stringWithFormat:@"llvc_%@_16k.onnx", shortId];
   NSString *b = [dir stringByAppendingPathComponent:file];
   if ([fm fileExistsAtPath:b]) return b;
-  NSString *c = [[NSBundle mainBundle] pathForResource:[file stringByDeletingPathExtension]
-                                                ofType:@"onnx"
-                                           inDirectory:@"flutter_assets/assets/llvc"];
-  if (c) return c;
+
+  NSString *main = [NSBundle mainBundle].bundlePath;
+  NSMutableArray<NSString *> *roots = [NSMutableArray array];
+  // 新布局（Flutter 3.x 实际用的这个）
+  [roots addObject:[main stringByAppendingPathComponent:@"Frameworks/App.framework/flutter_assets/assets/llvc"]];
+  // 旧布局
+  [roots addObject:[main stringByAppendingPathComponent:@"flutter_assets/assets/llvc"]];
+  // 直接问 FlutterViewController 所在的 bundle，版本再变也能跟上
+  Class fvc = NSClassFromString(@"FlutterViewController");
+  if (fvc) {
+    NSString *fw = [NSBundle bundleForClass:fvc].bundlePath;
+    if (fw.length) [roots addObject:[fw stringByAppendingPathComponent:@"flutter_assets/assets/llvc"]];
+  }
+  for (NSString *r in roots) {
+    NSString *c = [r stringByAppendingPathComponent:file];
+    if ([fm fileExistsAtPath:c]) {
+      rb_flog(@"LLVC 模型命中 %@", c);
+      return c;
+    }
+  }
+
+  // 兜底：包内递归找同名文件（只在前面全落空时跑一次，代价可接受）
+  NSDirectoryEnumerator *en = [fm enumeratorAtPath:main];
+  NSInteger guard = 0;
+  for (NSString *rel in en) {
+    if (++guard > 20000) break;
+    if ([[rel lastPathComponent] isEqualToString:file]) {
+      NSString *full = [main stringByAppendingPathComponent:rel];
+      rb_flog(@"LLVC 模型递归命中 %@", full);
+      return full;
+    }
+  }
+  rb_flog(@"LLVC 模型四种路径全落空：%@（沙盒/新布局/旧布局/递归）", file);
   return nil;
 }
 
