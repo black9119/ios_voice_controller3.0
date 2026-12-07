@@ -335,14 +335,15 @@ static void rb_log_footprint(NSString *tag) {
     if ([prePitch isKindOfClass:[NSNumber class]]) _pitch = prePitch.doubleValue;
     if ([preVpio isKindOfClass:[NSNumber class]]) _vpioWanted = preVpio.boolValue;
     if (!rb_rvc_platform_supported()) {
-      // iOS 18 以下不跑端侧模型。这里如果照样起引擎，它会一直占着麦克风输入，
-      // 后面 Zego 用自己的采集就只能拿到静音——A（iPhone 7 / iOS 12）那边
-      // 就是这样一声不出的。直接不起，交给 Zego 自带麦克风。
-      rb_flog(@"prewarm 跳过：本机系统 %@ 不支持端侧变声，不占用麦克风（麦克风权限=%d，0=未决 1=拒绝 2=允许）",
+      // 低版本照样起采集引擎（Dart 会传 pitch=0、voice=""，只做原声上行）。
+      // 之前在这里直接跳过，是以为自己的引擎抢走了麦克风；实测 A 端改用
+      // Zego 自带麦克风之后，B 收到的仍然是 0.0，说明不是抢占。
+      // 现在反过来：自己采集，并把采集电平 RMS 写进日志，本机有没有声音直接可查。
+      _pitch = 0.0;
+      _voice = @"";
+      rb_flog(@"prewarm：本机系统 %@ 不支持端侧变声，改用原生采集做原声上行（麦克风权限=%d，0=未决 1=拒绝 2=允许）",
               [UIDevice currentDevice].systemVersion,
               (int)[AVAudioSession sharedInstance].recordPermission);
-      result(@(0));
-      return;
     }
     rb_flog(@"prewarm 音调=%.1f 半音 vpio=%d", _pitch, (int)_vpioWanted);
     dispatch_async(_engineQueue, ^{
@@ -927,7 +928,7 @@ static void rb_log_footprint(NSString *tag) {
     for (int i = 0; i < frames; i++) sq += (double)src[i] * (double)src[i];
     _inSumSq += sq;
     _inN += frames;
-    if (_inN >= 48000 * 3) {
+    if (_inN >= 48000) {
       double rms = sqrt(_inSumSq / (double)_inN);
       double db = 20.0 * log10(rms > 1e-7 ? rms : 1e-7);
       rb_flog(@"采集电平 RMS=%.1f dBFS（-45以下对面基本听不见，-12以上容易压爆）", db);

@@ -450,16 +450,13 @@ class ZegoService {
       osSupportsVoice = await RbVoice.instance.rvcAvailable();
     } catch (_) {}
     if (!osSupportsVoice) {
-      _customCapture = false;
+      // 低版本不跑模型，但仍然走自己的采集：A 端（iPhone 7 / iOS 12.5.7）
+      // 用 Zego 自带麦克风推出去的流，B 那边收到的声浪一直是 0.0，
+      // 而同一个 App 在 iOS 18 上用自定义采集推流是通的。
+      // 所以这里反过来：采集仍然自己来，只是音色不处理（0 半音、无模型），
+      // 同时把采集电平打进日志——本机到底有没有采到声音，一眼能看见。
       voiceFallbackReason = '本机系统不支持端侧变声（需要 iOS 18），这一通是原声';
-      RbVoice.instance.logf('跳过原生采集：本机系统不支持端侧变声，走 Zego 自带麦克风');
-      // 关键：预热阶段可能已经把原生引擎拉起来了，它攥着麦克风输入，
-      // Zego 用自己的采集只会拿到静音（真机：对方声浪 0.0 一整天）。
-      // 先停掉自己的引擎，把麦克风完整交还给 SDK。
-      await RbVoice.instance.stop();
-      await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
-      await ZegoExpressEngine.instance.muteMicrophone(false);
-      return;
+      RbVoice.instance.logf('低版本：不加载模型，但用原生采集做原声上行（0 半音）');
     }
     try {
       RbVoice.instance.onPcm = _onNativePcm;
@@ -467,8 +464,8 @@ class ZegoService {
       // 反过来做时，VPIO 初始化会和 Zego 的设备枚举抢 AVFCapture 全局锁，
       // 表现就是接听瞬间卡死/被系统杀掉（闪退）。
       _nativeSampleRate = await RbVoice.instance.enable(
-        pitch: Globals.nativeVoicePitch,
-        voice: Globals.voiceModel,
+        pitch: osSupportsVoice ? Globals.nativeVoicePitch : 0.0,
+        voice: osSupportsVoice ? Globals.voiceModel : '',
       );
       // 耳返状态跟着全局开关走：上一通开着的，这一通接着开
       await RbVoice.instance.setSidetone(
