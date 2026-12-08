@@ -23,9 +23,9 @@
 
 #define RB_FRAME_OUT 960 // 20ms @48k，Zego 自定义采集的标准帧长
 #define RB_WORK_CHUNK 4800
-/// LLVC 预灌水位：120ms @48k。推理偶尔慢一块时先吃这点缓冲，不至于立刻断音。
-/// 代价是通话总延迟多 120ms，换来的是"不碎"，这笔账在通话里划算。
-#define RB_LLVC_PRIME 5760
+/// LLVC 预灌水位：80ms @48k。原来 120ms，实测 RTF 平均 0.25、偶尔峰值 240ms，
+/// 120+100 两层缓冲叠起来通话延迟太明显，压到 80ms 仍然扛得住常规抖动。
+#define RB_LLVC_PRIME 3840
 
 // ---------------- 落盘日志（闪退后还能捞回来） ----------------
 // 真机闪退时 syslog 常常来不及抓，所以同时写一份到沙盒
@@ -192,6 +192,7 @@ static int rb_perm_int(void) {
   float *_zIn48;         // 对齐到 48k 后的输入（回调采样率不是 48k 时用）
   int16_t *_zOut48;      // 处理完的 48k 结果，再折算回回调采样率
   double _zResPhase;     // 非整数倍换算的相位
+  double _zOutGain;      // 变声输出电平归一增益（慢速自适应）
   int _zCallbacks;       // 回调次数，用于首帧/异常日志
   int _zLastSampleRate;  // 上次回调的采样率，变了就报一次
   int _zLastChannel;     // 上次回调的声道数
@@ -644,15 +645,14 @@ static int rb_perm_int(void) {
 - (void)applySessionCategory:(BOOL)activate {
   NSError *err = nil;
   AVAudioSession *session = [AVAudioSession sharedInstance];
-  // 通话默认走听筒，不强制 DefaultToSpeaker：避免接通后被钉成扬声器外放，
-  // 外放声音又被自身麦克风回收送回对方形成回声。
-  // options 一定要显式要扬声器：PlayAndRecord + options:0 的默认输出是顶部听筒，
-  // 再叠 VoiceChat 模式音量被压得很低，对方的声音等于听不见。
-  // Zego 的 iOS SDK 自己会带 DefaultToSpeaker，我们后设一次就把它盖掉了。
+  // v21：默认走听筒，不再要 DefaultToSpeaker。
+  // 上一版双端都外放，各自的喇叭声音又被自己的麦克风收回去：
+  // A 听到的是"自己的原声 + 自己变调后的回声"，叠在一起就是"变声极差"。
+  // 听筒模式 + VoiceChat 模式本身带硬件 AEC，才是通话该有的形态。
+  // 想外放的用户在通话界面点扬声器按钮即可（Zego setAudioRouteToSpeaker）。
   [session setCategory:AVAudioSessionCategoryPlayAndRecord
                    mode:AVAudioSessionModeVoiceChat
-                options:AVAudioSessionCategoryOptionDefaultToSpeaker |
-                        AVAudioSessionCategoryOptionAllowBluetooth
+                options:AVAudioSessionCategoryOptionAllowBluetooth
                   error:&err];
   // 通话中这条路径必须「幂等且零副作用」：只改 category，别的一概不碰。
   // setPreferredSampleRate / setPreferredIOBufferDuration / overrideOutputAudioPort
@@ -663,8 +663,9 @@ static int rb_perm_int(void) {
   [session setPreferredSampleRate:48000.0 error:nil];
   [session setPreferredIOBufferDuration:0.01 error:nil];
   [session setActive:YES error:&err];
+  // 显式声明"不强制外放"：否则上一次通话切过的 Speaker 状态会被继承下来
   NSError *ovErr = nil;
-  [session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:&ovErr];
+  [session overrideOutputAudioPort:AVAudioSessionPortOverrideNone error:&ovErr];
   if (err) {
     rb_flog(@"音频会话设置告警: %@", err.localizedDescription);
   } else {
@@ -914,12 +915,14 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zIn48 = (float *)calloc(16384, sizeof(float));
   _zOut48 = (int16_t *)calloc(16384, sizeof(int16_t));
   _zResPhase = 0.0;
+  _zOutGain = 1.0;
   _zCap = 48000; // 1 秒
   _zRing = (float *)calloc((size_t)_zCap, sizeof(float));
   _zRead = 0;
   _zCount = 0;
-  // 50ms 目标延迟：LLVC 是 4800 样本一跳地产出，不给这点余量，回调就会一块一块地断
-  _zDelay = 4800;
+  // 60ms 目标延迟：Llvc 每次产出 26ms，消费粒度 10ms，60ms 足够抹平抖动，
+  // 又不至于像原来 100ms 那样让通话明显"对不上嘴"。
+  _zDelay = 2880;
   if (!_in16 || !_out16 || !_nsBuf || !_zIn || !_zOut || !_zRing || !_zIn48 || !_zOut48) {
     rb_flog(@"inline：缓冲分配失败");
     _running = NO;
@@ -1088,6 +1091,28 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     src += (n - _zCap);
     n = _zCap;
   }
+  // 输出电平归一：LLVC 出来的电平天生偏低（真机实测 -33~-43 dBFS，
+  // 比输入还低 10 dB 以上），直接推给 Zego，SDK 的 AGC 会一路追着往上拉，
+  // 对方听到的就是"忽大忽小 + 发闷"。这里按块算 RMS，慢速往 -18 dBFS 靠。
+  if (_zOutGain <= 0.0) _zOutGain = 1.0;
+  double rms = 0.0;
+  for (int i = 0; i < n; i++) rms += (double)src[i] * (double)src[i];
+  rms = sqrt(rms / (double)n);
+  if (rms > 1e-5) {
+    double want = 0.125 / rms; // 目标 RMS 0.125 ≈ -18 dBFS
+    if (want > 6.0) want = 6.0;
+    if (want < 0.5) want = 0.5;
+    _zOutGain = _zOutGain * 0.75 + want * 0.25;
+    if (_zOutGain > 6.0) _zOutGain = 6.0;
+    if (_zOutGain < 0.5) _zOutGain = 0.5;
+    static int sGainLog = 0;
+    if (++sGainLog % 512 == 0) {
+      rb_flog(@"inline 输出归一 块RMS=%.1f dBFS 增益=%.2f（%.1f dB）",
+              20.0 * log10(rms > 1e-7 ? rms : 1e-7), _zOutGain,
+              20.0 * log10(_zOutGain));
+    }
+  }
+
   @synchronized(self) {
     if (_zCount + n > _zCap) {
       int drop = _zCount + n - _zCap;
@@ -1097,8 +1122,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _zUnderrun += drop;
     }
     int w = (_zRead + _zCount) % _zCap;
+    double g = _zOutGain;
     for (int i = 0; i < n; i++) {
-      _zRing[w] = src[i];
+      double v = (double)src[i] * g;
+      if (v > 0.98) v = 0.98;
+      if (v < -0.98) v = -0.98;
+      _zRing[w] = (float)v;
       if (++w == _zCap) w = 0;
     }
     _zCount += n;

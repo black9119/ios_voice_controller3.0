@@ -115,11 +115,13 @@ class ZegoService {
       await engine.enableTransientANS(true);
       await engine.enableAGC(true);
 
-      // 语音流：48kbps 单声道，通话够用且底噪低
+      // 语音流：128kbps 单声道。
+      // 48kbps 那档会把 4kHz 以上几乎全砍掉，变声后的女声一听就"闷、像对讲机"，
+      // 这是上一版"变声极差"的一半原因（另一半是双端外放的回声）。
       await engine.setAudioConfig(
-        ZegoAudioConfig.preset(ZegoAudioConfigPreset.StandardQuality),
+        ZegoAudioConfig.preset(ZegoAudioConfigPreset.HighQuality),
       );
-      debugPrint('[Zego] 音频参数已调优（通话模式 + 3A + 标准码率）');
+      debugPrint('[Zego] 音频参数已调优（通话模式 + 3A + 128kbps）');
     } catch (e) {
       debugPrint('[Zego] 音频参数设置失败: $e');
     }
@@ -274,8 +276,8 @@ class ZegoService {
       // 不传 canvas：只放音频，不建视频视图
       await ZegoExpressEngine.instance.startPlayingStream(streamId);
       _startLevelMonitor();
-      // 播放音量留出余量，避免扬声器过响被自己的麦克风收回去
-      await ZegoExpressEngine.instance.setPlayVolume(streamId, 80);
+      // 走听筒了，音量给满（听筒比扬声器轻 10dB 以上，80 会嫌小）
+      await ZegoExpressEngine.instance.setPlayVolume(streamId, 100);
       debugPrint('[Zego] 开始拉流 $streamId');
       RbVoice.instance.logf('Zego 开始拉流 $streamId');
     } catch (e) {
@@ -323,11 +325,11 @@ class ZegoService {
       if (_publishing || _userId.isEmpty) return;
       // 铃声用 audioplayers 播过，音频会话可能停在「播放」态，
       // 这里重新锁回听筒 + 通话模式，保证硬件回声消除生效
-      // 扬声器。之前一直是听筒，听筒叠加 VoiceChat 模式音量被压得很低，
-      // 加上我们自己的引擎也会把会话改成 PlayAndRecord，实际输出等于哑的。
-      // 先用扬声器把「B 到底能不能出声」这件事确认掉，回声后面单独治。
-      await ZegoExpressEngine.instance.setAudioRouteToSpeaker(true);
-      RbVoice.instance.logf('Zego: 已设扬声器路由');
+      // v21：改回听筒。双端外放时，各自喇叭放出来的声音被自己的麦克风收回去，
+      // A 听到的是「B 的变声 + 变声的回声」，听起来就是"极差"。
+      // 听筒 + VoiceChat 自带硬件 AEC，是通话的正确形态；要外放由界面按钮手动切。
+      await ZegoExpressEngine.instance.setAudioRouteToSpeaker(false);
+      RbVoice.instance.logf('Zego: 已设听筒路由（外放会自激回声，需要时界面手动切）');
       await ZegoExpressEngine.instance
           .setAudioDeviceMode(ZegoAudioDeviceMode.Communication);
       RbVoice.instance.logf('Zego: 已设 Communication 模式');
