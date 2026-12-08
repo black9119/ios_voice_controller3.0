@@ -738,9 +738,12 @@ static int rb_perm_int(void) {
         [_engLock unlock];
       }
     }
-    // 蓝牙链路抖动比有线大，延迟线至少要 90ms，否则一路断字
-    if (bt && _zDelay < 4320) {
-      _zDelay = 4320;
+    // v33：蓝牙不再强拉 90ms。这里原来写死"至少要 90ms"，但没有任何真机数据支撑，
+    // 而它跟 applyInlineDelayForRate 里的 4320 是两处独立的硬编码 —— 一处改了一处
+    // 没改，就会出现"蓝牙进来先被抬到 90ms，再被路由重设回 90ms"的僵局。
+    // 现在统一由基准 60ms 起步，真抖就由断流自适应 +20ms 一档往上加。
+    if (bt && _zDelay < 2880) {
+      _zDelay = 2880;
     }
   }
   if (bt) {
@@ -981,8 +984,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 /// 按回调采样率/路由重设恒定延迟：
 ///   有线 48k  → 60ms（够抹平 26ms 推理块的抖动）
 ///   蓝牙 HFP  → 90ms（蓝牙链路抖动大，60ms 会掉字）
+/// v33：蓝牙那档从 90ms 降到 60ms。真机日志里蓝牙场景下并没有出现"必须垫 90ms
+/// 才不断流"的证据，90ms 是拍脑袋给的；现在断流会自适应 +20ms 一档往上加，
+/// 所以基准给低一档更合适——垫子不够它自己会长，垫多了没人替它收。
 - (void)applyInlineDelayForRate:(int)sr bluetooth:(BOOL)bt {
-  int delay = bt ? 4320 : 2880; // 90ms / 60ms @48k
+  int delay = 2880; // 统一 60ms @48k；蓝牙不再单独垫 90ms，靠自适应按需加长
   _zDelayBase = delay;
   if (_zDelay != delay) {
     rb_flog(@"inline：延迟线 %d → %d 样本（%.0fms → %.0fms，蓝牙=%d）",
@@ -1041,6 +1047,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zCount = 0;
   // 60ms 目标延迟：Llvc 每次产出 26ms，消费粒度 10ms，60ms 足够抹平抖动，
   // 又不至于像原来 100ms 那样让通话明显"对不上嘴"。
+  // v33：为什么不再砍到 40ms —— 真机日志里 LLVC 单块峰值 47ms（平均 15.5ms），
+  // 40ms 的垫子连一次峰值都吃不下，会把 v22 好不容易消掉的断流"咔哒"重新引回来。
+  // 断流的听感代价（电流音）远大于 20ms 的延迟收益，所以基准保持 60ms。
   _zDelay = 2880;
   _zDelayBase = 2880;
   _zLastUnderrunAt = 0;
@@ -1216,10 +1225,14 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         rb_flog(@"inline：检测到断流(第%d次)，延迟线放宽到 %.0fms", _zUnderrunEvents,
                 _zDelay / 48.0);
       }
-    } else if (_zLoggedFirstOut && _zDelay >= _zDelayBase + 1920 &&
+    } else if (_zLoggedFirstOut && _zDelay >= _zDelayBase + 960 &&
                now - _zLastUnderrunAt > 15.0) {
-      // 连续 5 秒没断流：说明抖动已经过去了，把多垫的延迟一档一档收回来，
-      // 否则一次开机预热导致的加长会整通跟着走，用户感知就是"一直在拖"。
+      // 连续 15 秒没断流：说明抖动已经过去了，把多垫的延迟一档一档收回来，
+      // 否则一次预热导致的加长会整通跟着走，用户感知就是"一直在拖"。
+      // v33：门槛从 base+1920（要垫两级才收）改成 base+960（垫一级就收）。
+      // 原来垫了一级 20ms 的，永远达不到 base+40ms 的回落线，这一趟电话就白多 20ms，
+      // 而且断流只要零散来几次，延迟只会一路往上爬、从不回头 —— 这就是
+      // "越打越慢"的根因。
       _zDelay -= 960;
       if (_zDelay < (_zDelayBase > 0 ? _zDelayBase : 2880)) {
         _zDelay = (_zDelayBase > 0 ? _zDelayBase : 2880);
@@ -2056,6 +2069,13 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 
 - (void)stopEngine {
   rb_flog(@"stopEngine 开始");
+  // v33：收尾时把这一通的延迟体检结论打一行，下次真机排查直接看这句，
+  // 不用再从几百行 RTF 里算。断流次数多 = 垫子不够；一直在 base+40ms = 抖动长。
+  if (_zCallbacks > 0) {
+    rb_flog(@"inline 收尾 回调=%d 次 最终延迟=%.0fms（基准 %.0fms）断流=%d 次 输出增益=%.2f",
+            _zCallbacks, _zDelay / 48.0, _zDelayBase / 48.0, _zUnderrunEvents,
+            _zOutGainSm);
+  }
   if (_inline) {
     // 顺序很重要：先把闸门关掉（回调进来会立刻 return），再去撤销 SDK 回调，
     // 最后才销毁模型。反过来的话，Zego 音频线程可能在销毁 model 的同时还在跑一条。
