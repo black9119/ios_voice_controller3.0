@@ -344,6 +344,20 @@ class ZegoService {
         await ZegoExpressEngine.instance.setAudioRouteToSpeaker(false);
         RbVoice.instance.logf('Zego: 已设听筒路由（外放会自激回声，需要时界面手动切）');
       }
+      // 耳机（蓝牙/有线）场景回声本来就很小，AEC 再用 Aggressive 会连自己的字一起咬掉，
+      // 变声后听起来"缺字、发虚"；免提/手机贴脸才需要 Aggressive。
+      try {
+        final Map<String, dynamic> info = await RbVoice.instance.audioInfo();
+        final String r = (info['route'] ?? '').toString().toLowerCase();
+        final bool headset = bt ||
+            r.contains('headset') ||
+            r.contains('headphone') ||
+            r.contains('lineout');
+        await ZegoExpressEngine.instance
+            .setAECMode(headset ? ZegoAECMode.Soft : ZegoAECMode.Aggressive);
+        RbVoice.instance.logf(
+            '回声消除=${headset ? "Soft(耳机)" : "Aggressive(手机/免提)"} 路由=$r');
+      } catch (_) {}
       await ZegoExpressEngine.instance
           .setAudioDeviceMode(ZegoAudioDeviceMode.Communication);
       RbVoice.instance.logf('Zego: 已设 Communication 模式');
