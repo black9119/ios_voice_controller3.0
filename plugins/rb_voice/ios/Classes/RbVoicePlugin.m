@@ -1087,14 +1087,19 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   int ch = _zLastChannel;
   {
     int nsr = sr, nch = ch;
-    @try {
-      if (param) {
-        id v = [param valueForKey:@"sampleRate"];
-        if (v) nsr = [v intValue];
-        id c = [param valueForKey:@"channel"];
-        if (c) nch = [c intValue];
+    // valueForKey 会把 int 装箱成 NSNumber（autorelease）。这个回调跑在 Zego 的
+    // 音频线程上，那类线程不一定挂了 autorelease pool，每秒 100 次的小对象就会
+    // 一直攒到通话结束——长通话里是几十 MB 的隐性增长。这里自带一个池。
+    @autoreleasepool {
+      @try {
+        if (param) {
+          id v = [param valueForKey:@"sampleRate"];
+          if (v) nsr = [v intValue];
+          id c = [param valueForKey:@"channel"];
+          if (c) nch = [c intValue];
+        }
+      } @catch (NSException *e) {
       }
-    } @catch (NSException *e) {
     }
     if (nch < 1) nch = 1;
     sr = nsr;
@@ -1134,8 +1139,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   }
   _zCallbacks++;
   if (_zCallbacks % 300 == 0) {
-    rb_flog(@"inline 健康 回调=%d 次 采样率=%d 断流=%d 次 延迟=%.0fms 增益=%.2f",
-            _zCallbacks, sr, _zUnderrunEvents, _zDelay / 48.0, _zOutGainSm);
+    // 同上：格式化字符串也是 autorelease 对象，音频线程上一样要自带池
+    @autoreleasepool {
+      rb_flog(@"inline 健康 回调=%d 次 采样率=%d 断流=%d 次 延迟=%.0fms 增益=%.2f",
+              _zCallbacks, sr, _zUnderrunEvents, _zDelay / 48.0, _zOutGainSm);
+    }
   }
   // ---- 采样率对齐 ----
   // Zego 内部采集不保证 48k（可能按 16k 出回调），而整条变声链路是 48k。

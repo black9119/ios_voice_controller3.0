@@ -407,6 +407,21 @@ class ZegoService {
           RbVoice.instance.logf('Zego: 采集源=Microphone（系统麦），静音=false');
         }
       }
+      // 关键：新一通电话一定重新拉流。流 id 是固定的 <room>_<user>，
+      // 上一通若异常收尾（对端杀进程、断网、来电直接挂断）没走到 logoutRoom，
+      // _playingStreams 里还留着同一个 id，_play 的幂等判断就会直接 return，
+      // 表现为「第二通电话 B 完全听不到 A」，而日志里却是一切正常。
+      // 这里在推流前把登记和 SDK 侧会话一起清干净。
+      if (_playingStreams.isNotEmpty) {
+        RbVoice.instance
+            .logf('Zego: 清掉上一通残留的拉流登记 [${_playingStreams.join(',')}]');
+        for (final String stale in _playingStreams.toList()) {
+          try {
+            await ZegoExpressEngine.instance.stopPlayingStream(stale);
+          } catch (_) {}
+        }
+        _playingStreams.clear();
+      }
       RbVoice.instance.logf('Zego: 准备 startPublishingStream $streamId');
       await ZegoExpressEngine.instance.startPublishingStream(streamId);
       _publishing = true;
