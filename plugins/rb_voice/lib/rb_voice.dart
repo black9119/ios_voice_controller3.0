@@ -77,12 +77,12 @@ class RbVoice {
   ///
   /// [pitch] 预热时就把当前预设的半音带上：shifter 是按这个值创建并做变调的，
   /// 预热不传就会用插件默认的 8.0，之后 enable 传别的值也改不动已经在跑的那个。
-  Future<int> prewarm({double pitch = 8.0, bool vpio = true}) async {
+  Future<int> prewarm({double pitch = 8.0, bool vpio = true, bool inline = false}) async {
     await _hook();
     try {
       final dynamic rate = await _channel
           .invokeMethod<dynamic>('prewarm',
-              <String, dynamic>{'pitch': pitch, 'vpio': vpio})
+              <String, dynamic>{'pitch': pitch, 'vpio': vpio, 'inline': inline})
           .timeout(const Duration(seconds: 6));
       if (rate is int) return rate;
       if (rate is num) return rate.toInt();
@@ -93,8 +93,10 @@ class RbVoice {
   /// 开启变声（同时开始采集）。pitch 单位是半音：+8 ≈ 男声变女声。
   /// [voice] 为空走 WSOLA 变调（2.0 原逻辑）；传音色 id 则走端侧 RVC，
   /// 但只有 iOS 16+ 且该音色模型已放入 App 沙盒 rvc 目录时才生效。
+  /// [inline] 为 true 时不自建 AVAudioEngine，改成挂在 Zego 自己的采集回调上处理，
+  /// 整机只保留 Zego 一套音频 IO（这是"本机一起引擎就听不到对方"的正解）。
   /// 返回设备实际采集采样率（0 = 启动失败），Dart 侧据此选 Zego 帧参数。
-  Future<int> enable({double pitch = 8.0, String voice = ''}) async {
+  Future<int> enable({double pitch = 8.0, String voice = '', bool inline = false}) async {
     await _hook();
     // 有预热任务就先等它完成，保证接听后第一帧就是变声后的声音
     final Future<bool>? warming = _warming;
@@ -107,7 +109,7 @@ class RbVoice {
       // 原生侧万一卡在设备锁上，3 秒就放弃，别把整条接听流程拖死
       rate = await _channel.invokeMethod<dynamic>(
         'enable',
-        <String, dynamic>{'pitch': pitch, 'voice': voice},
+        <String, dynamic>{'pitch': pitch, 'voice': voice, 'inline': inline},
       ).timeout(const Duration(seconds: 3));
     } catch (_) {
       return 0;

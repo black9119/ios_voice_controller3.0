@@ -118,14 +118,17 @@ class _BCallScreenState extends State<BCallScreen> {
     setState(() => _status = 'in_call');
     _startTimer();
     // 仅在启用原生变声时预热引擎；原声模式不起 VPIO，避免与 Zego 抢锁。
-    // v19 自检包：前 N 秒要走原声，这里就不能提前把引擎拉起来，等延时任务自己启。
+    // v20：预热只装模型（inline），绝不建 AVAudioEngine。
     if (Globals.useNativeVoice && ZegoService.voiceDeferSeconds == 0) {
-      // 等麦克风引擎（含 VPIO）先就绪，最多等 1.5 秒；没就绪也继续，
+      // 等麦克风引擎先就绪，最多等 1.5 秒；没就绪也继续，
       // 原生侧还有 3 秒兜底，绝不会把接听流程卡死
       final int warm = await RbVoice.instance
-          .prewarm(pitch: Globals.nativeVoicePitch, vpio: Globals.vpioEnabled)
+          .prewarm(
+              pitch: Globals.nativeVoicePitch,
+              vpio: Globals.vpioEnabled,
+              inline: true)
           .timeout(const Duration(milliseconds: 1500), onTimeout: () => 0);
-      RbVoice.instance.logf('接听：预热结果 rate=$warm');
+      RbVoice.instance.logf('接听：预热结果 rate=$warm（inline：只装模型）');
     } else if (Globals.useNativeVoice) {
       RbVoice.instance.logf(
           '接听：自检包，前 ${ZegoService.voiceDeferSeconds} 秒不起引擎，到点再切变声');

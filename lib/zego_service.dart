@@ -22,7 +22,7 @@ class ZegoService {
   /// v19 自检用：接听后先跑这么多秒「原声」（完全不启本机引擎），到点再切变声链路。
   /// 目的：在同一通电话里做 A/B 对照，一次就能证明「本机引擎在跑 → 收不到对方」。
   /// 改回 0 即恢复「接听即变声」的正常行为。
-  static const int voiceDeferSeconds = 12;
+  static const int voiceDeferSeconds = 0;
 
   /// 当前所处阶段，会打进声浪日志，方便事后按时间切片对照
   static String diagStage = '未开始';
@@ -34,6 +34,9 @@ class ZegoService {
 
   /// 2.0 原生变声是否已接管采集
   bool _customCapture = false;
+
+  /// v20：变声挂在 Zego 自身的采集回调上（本机不再自建音频 IO）
+  bool _inlineCapture = false;
   int _nativeSampleRate = 48000;
   int _pcmCount = 0;
 
@@ -366,7 +369,7 @@ class ZegoService {
       // PlayAndRecord 顶成 SoloAmbient（A 端 iOS 12 就是这样，接起后 1 秒整个
       // 变成 SoloAmbient，采集和输出同时死）。这里在几个关键节点各校正一次，
       // 次数少、间隔开，不会和 Zego 形成互拆。
-      if (_customCapture) {
+      if (_customCapture && !_inlineCapture) {
         for (final int ms in <int>[600, 1500, 3000]) {
           Future<void>.delayed(Duration(milliseconds: ms), () {
             if (!_publishing || _userId.isEmpty || !_customCapture) return;
@@ -523,12 +526,18 @@ class ZegoService {
     }
     try {
       RbVoice.instance.onPcm = _onNativePcm;
-      // 顺序很关键：先起我们自己的采集引擎（含系统 VPIO），再让 Zego 接管自定义采集。
-      // 反过来做时，VPIO 初始化会和 Zego 的设备枚举抢 AVFCapture 全局锁，
-      // 表现就是接听瞬间卡死/被系统杀掉（闪退）。
+      // v20：先把采集源钉回系统麦克风，再让变声挂到 Zego 的采集回调上。
+      // 上一通如果停在 Custom，这里不钉回来就没人往 SDK 送 PCM，等于哑掉。
+      await ZegoExpressEngine.instance
+          .setAudioSource(ZegoAudioSourceType.Microphone);
+      await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
+      await ZegoExpressEngine.instance.muteMicrophone(false);
+      RbVoice.instance.logf('inline：采集源=Microphone（Zego 自己采，变声在 SDK 回调里做）');
+      // 顺序很关键：先让模型/链路就绪，再接 SDK 的采集回调。
       _nativeSampleRate = await RbVoice.instance.enable(
         pitch: osSupportsVoice ? Globals.nativeVoicePitch : 0.0,
         voice: osSupportsVoice ? Globals.voiceModel : '',
+        inline: true,
       );
       // 耳返状态跟着全局开关走：上一通开着的，这一通接着开
       await RbVoice.instance.setSidetone(
@@ -545,18 +554,15 @@ class ZegoService {
         await ZegoExpressEngine.instance.muteMicrophone(false);
         return;
       }
-      // 关键：这里必须用 setAudioSource，不能用 enableCustomAudioIO。
-      // enableCustomAudioIO 是「自定义采集 + 自定义渲染」整套接管：SDK 同时关掉
-      // 自己的播放，必须由我们调 fetchCustomAudioRenderPCMData 拉远端数据再自己播。
-      // 我们从来没拉过，所以对方的声音在 SDK 里就断了——流是 Playing、首帧也到了，
-      // 就是一声不出（真机 09:43 日志：收到对方第一帧音频 + 路由听筒 + 音量 1.00）。
-      // setAudioSource(Custom) 只换采集源，渲染仍由 SDK 负责，对方的声音正常播。
-      final int srcRet =
-          await ZegoExpressEngine.instance.setAudioSource(ZegoAudioSourceType.Custom);
-      RbVoice.instance.logf('Zego 采集源设为自定义（内部渲染保留）ret=$srcRet');
+      // v20：不再切自定义采集源。变声已经挂在 Zego 自己的采集回调上，
+      // 采集源保持 Microphone —— 整机只有 Zego 一套音频 IO，
+      // 远端播放不会再被我们自己的引擎拆掉（v16/v19 的哑都是这么来的）。
+      _inlineCapture = true;
       _customCapture = true;
-      diagStage = '变声(引擎开)';
-      debugPrint('[RbVoice] 采集启动 rate=$_nativeSampleRate voice=${Globals.voiceModel}');
+      diagStage = '变声(Zego采集回调)';
+      RbVoice.instance.logf(
+          'Zego 采集源保持 Microphone（inline：改的是 SDK 采集回调里的 PCM）');
+      debugPrint('[RbVoice] 采集启动 rate=$_nativeSampleRate voice=${Globals.voiceModel} inline=true');
     } catch (e) {
       _customCapture = false;
       voiceFallbackReason = '变声引擎启动异常（$e），这一通是原声';
@@ -586,10 +592,14 @@ class ZegoService {
   Future<void> _stopNativeCapture() async {
     if (!_customCapture) return;
     _customCapture = false;
+    final bool inline = _inlineCapture;
+    _inlineCapture = false;
     try {
       await RbVoice.instance.stop();
-      await ZegoExpressEngine.instance
-          .setAudioSource(ZegoAudioSourceType.Microphone);
+      if (!inline) {
+        await ZegoExpressEngine.instance
+            .setAudioSource(ZegoAudioSourceType.Microphone);
+      }
     } catch (e) {
       debugPrint('[RbVoice] 采集关闭失败: $e');
     }
@@ -634,6 +644,9 @@ class ZegoService {
   /// 16bit 单声道 PCM → Zego 自定义采集通道
   void _onNativePcm(Uint8List data) {
     if (!_publishing || data.isEmpty) return;
+    // inline 模式下原生不再回吐 PCM（数据直接在 Zego 采集回调里换掉了），
+    // 这里只做兜底，防止误把采集源又顶成自定义。
+    if (_inlineCapture) return;
     _pcmCount++;
     if (_pcmCount == 1 || _pcmCount % 500 == 0) {
       RbVoice.instance.logf('Zego: 第 $_pcmCount 帧 PCM 长度=${data.length} rate=$_nativeSampleRate');

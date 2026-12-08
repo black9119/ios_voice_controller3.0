@@ -11,6 +11,9 @@ Pod::Spec.new do |s|
   s.public_header_files = 'Classes/**/*.h'
   s.ios.deployment_target = '12.0'
   s.dependency 'Flutter'
+  # v20：不再自建 AVAudioEngine，改成挂在 Zego 自己的采集回调上处理 PCM。
+  # 需要 Zego 原生 SDK 的头文件（zego_express_engine 已经把它作为 vendored framework 装好）。
+  s.dependency 'zego_express_engine'
   # ONNX Runtime 直接随插件内置：官方 pod 源 download.onnxruntime.ai 已失效，改为自带设备切片
   s.vendored_frameworks = 'Frameworks/onnxruntime.xcframework'
   s.frameworks       = 'AVFoundation', 'AudioToolbox', 'CoreAudio', 'Accelerate', 'CoreML', 'CoreFoundation', 'CoreGraphics', 'Network'

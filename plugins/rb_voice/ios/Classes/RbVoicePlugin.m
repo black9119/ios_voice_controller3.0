@@ -12,6 +12,16 @@
 #include <math.h>
 #include <unistd.h>
 
+// v20：Zego 原生 SDK 头文件（由 zego_express_engine 这个 pod 提供）。
+// 有了它就能把变声挂到 SDK 自己的「采集处理回调」上，
+// 不再自建 AVAudioEngine —— 那才是"本机一跑引擎，Zego 就收不到对方"的根源。
+#if __has_include(<ZegoExpressEngine/ZegoExpressEngine.h>)
+#import <ZegoExpressEngine/ZegoExpressEngine.h>
+#define RB_HAS_ZEGO_SDK 1
+#else
+#define RB_HAS_ZEGO_SDK 0
+#endif
+
 #define RB_FRAME_OUT 960 // 20ms @48k，Zego 自定义采集的标准帧长
 #define RB_WORK_CHUNK 4800
 /// LLVC 预灌水位：120ms @48k。推理偶尔慢一块时先吃这点缓冲，不至于立刻断音。
@@ -85,10 +95,17 @@ static void rb_log_footprint(NSString *tag) {
   rb_flog(@"内存%@ footprint=%.0fMB（iPhone XR 可用上限约 1.4GB）", tag, rb_footprint_mb());
 }
 
+#if RB_HAS_ZEGO_SDK
+@interface RbVoicePlugin () <ZegoCustomAudioProcessHandler>
+#else
 @interface RbVoicePlugin ()
+#endif
 - (void)handleFloats:(const float *)src frames:(int)frames;
 - (BOOL)startEngineWithSessionSetup:(BOOL)doSessionSetup;
 - (void)teardownEngineKeepModel;
+- (BOOL)startInlineEngine;
+- (void)pushInlineOutput:(const float *)src count:(int)n;
+- (int)popInlineOutput:(int16_t *)dst count:(int)n;
 @end
 
 static int rb_perm_int(void) {
@@ -166,6 +183,21 @@ static int rb_perm_int(void) {
   double _wsolaMsTotal;
   int _wsolaBlocks;
   double _wsolaMaxMs;
+
+  // ---- v20 inline 模式：不建 AVAudioEngine，直接在 Zego 采集回调里换数据 ----
+  BOOL _inline;          // YES = 变声挂在 Zego 采集回调上，本机不开第二套音频 IO
+  float *_zRing;         // 变声结果的环形缓冲（48k 单声道 float）
+  int _zCap;             // 环容量（样本）
+  int _zRead;
+  int _zCount;
+  int _zDelay;           // 目标延迟样本数：靠它把"生产慢一拍"吃掉，保证不断音
+  int _zUnderrun;        // 欠载插入的静音样本数
+  float *_zIn;           // 回调里的输入临时缓冲（float）
+  int16_t *_zOut;        // 回调里的输出临时缓冲
+  int _zCallbacks;       // 回调次数，用于首帧/异常日志
+  int _zLastSampleRate;  // 上次回调的采样率，变了就报一次
+  int _zLastChannel;     // 上次回调的声道数
+  BOOL _zLoggedFirstOut;
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
@@ -209,9 +241,11 @@ static int rb_perm_int(void) {
     rb_flog(@"enable 调用 参数=%@", call.arguments);
     NSNumber *pitch = nil;
     NSString *voice = nil;
+    NSNumber *wantInline = nil;
     if ([call.arguments isKindOfClass:[NSDictionary class]]) {
       pitch = ((NSDictionary *)call.arguments)[@"pitch"];
       voice = ((NSDictionary *)call.arguments)[@"voice"];
+      wantInline = ((NSDictionary *)call.arguments)[@"inline"];
     }
     _pitch = pitch ? pitch.doubleValue : 8.0;
     if ([voice isKindOfClass:[NSString class]]) _voice = [voice copy];
@@ -220,11 +254,12 @@ static int rb_perm_int(void) {
       result(@(0));
       return;
     }
+    BOOL inlineMode = wantInline ? wantInline.boolValue : NO;
     // 起引擎绝不能占着主线程：VPIO 的 setVoiceProcessingEnabled 内部会走
     // AVFCapture 的全局设备注册锁，和 Zego 的音频/设备枚举撞上会主线程死锁，
     // 表现就是接听瞬间被系统 watchdog 杀掉（闪退）
     dispatch_async(_engineQueue, ^{
-      BOOL ok = [self startEngine];
+      BOOL ok = inlineMode ? [self startInlineEngine] : [self startEngine];
       dispatch_async(dispatch_get_main_queue(), ^{
         result(@(ok ? self->_sampleRate : 0));
       });
@@ -389,9 +424,11 @@ static int rb_perm_int(void) {
     // 这里不设就只能用默认 8.0，用户选了别的预设也听不出变化。
     NSNumber *prePitch = nil;
     NSNumber *preVpio = nil;
+    NSNumber *preInline = nil;
     if ([call.arguments isKindOfClass:[NSDictionary class]]) {
       prePitch = ((NSDictionary *)call.arguments)[@"pitch"];
       preVpio = ((NSDictionary *)call.arguments)[@"vpio"];
+      preInline = ((NSDictionary *)call.arguments)[@"inline"];
     }
     if ([prePitch isKindOfClass:[NSNumber class]]) _pitch = prePitch.doubleValue;
     if ([preVpio isKindOfClass:[NSNumber class]]) _vpioWanted = preVpio.boolValue;
@@ -407,6 +444,20 @@ static int rb_perm_int(void) {
       return;
     }
     rb_flog(@"prewarm 音调=%.1f 半音 vpio=%d", _pitch, (int)_vpioWanted);
+    if (preInline.boolValue) {
+      // v20：inline 模式预热只装模型，绝不建 AVAudioEngine。
+      // 一旦建了，本机就有第二套音频 IO，Zego 那边立刻收不到对方（v19 已实测）。
+      _inline = YES;
+      rb_flog(@"prewarm：inline 模式，只预装模型，不启 AVAudioEngine");
+      dispatch_async(_rvcQueue, ^{
+        [self switchVoice:self->_voice];
+        int ready = (self->_llvcReady || self->_rvcReady) ? 1 : 0;
+        rb_flog(@"prewarm：inline 模型就绪=%d 音色=%@", ready,
+                self->_voice.length ? self->_voice : @"-");
+        dispatch_async(dispatch_get_main_queue(), ^{ result(@(48000)); });
+      });
+      return;
+    }
     dispatch_async(_engineQueue, ^{
       BOOL ok = [self startEngine];
       dispatch_async(dispatch_get_main_queue(), ^{
@@ -752,6 +803,200 @@ static int rb_perm_int(void) {
       }
     }
   }
+}
+
+// ==================== v20：inline 模式（挂在 Zego 采集回调上） ====================
+//
+// 为什么不再自建 AVAudioEngine —— 三次真机数据指向同一件事：
+//   v12  A 不起引擎          → A 的「右侧声浪」15.9/24.6，能收到对方；
+//   v16  A、B 都起引擎        → 两边「右侧声浪」全程 0.0，全哑；
+//   v19  B 接听 12 秒后起引擎 → B 的「右侧声浪」从 10.2 直接掉到 0.0 并再没回来。
+// 结论：本机只要再开一套音频 IO，Zego 的播放管线就被拆掉。
+//
+// 现在的做法：Zego 自己采集（AEC/AGC/NS 照常），在它的
+// onProcessCapturedAudioData 回调里把 PCM 换成变声后的数据，
+// 整机只有 Zego 一套 IO，不存在抢。
+//
+// 回调在实时线程上，LLVC 一块要 22ms，不能在里面等，所以做一条延迟线：
+// 回调只负责「塞进去 / 取出来」，推理在 _rvcQueue 上异步跑，_zDelay 抹平抖动。
+
+- (BOOL)startInlineEngine {
+  if (_running && _inline) {
+    if (_shifter) rb_wsola_set_pitch(_shifter, (float)_pitch);
+    rb_flog(@"inline：已在运行，复用 rate=%d 音调=%.1f（不重挂回调）", _sampleRate, _pitch);
+    return YES;
+  }
+  if (_running) [self stopEngine];
+  _inline = YES;
+  _sampleRate = 48000; // inline 固定 48k；回调里若不一致会打日志并原样放过
+  _sessionFixCount = 0;
+  _engineRestartFails = 0;
+  _lastRepairAt = 0;
+  _loggedFirstBuf = NO;
+  _zLoggedFirstOut = NO;
+  _zCallbacks = 0;
+  _zLastSampleRate = 0;
+  _zLastChannel = 0;
+  _zUnderrun = 0;
+
+  _cap = 4096;
+  _in16 = (int16_t *)calloc((size_t)_cap, sizeof(int16_t));
+  _out16 = (int16_t *)calloc((size_t)_cap, sizeof(int16_t));
+  _nsBuf = (float *)calloc((size_t)_cap, sizeof(float));
+  _zIn = (float *)calloc(4096, sizeof(float));
+  _zOut = (int16_t *)calloc(4096, sizeof(int16_t));
+  _zCap = 48000; // 1 秒
+  _zRing = (float *)calloc((size_t)_zCap, sizeof(float));
+  _zRead = 0;
+  _zCount = 0;
+  // 50ms 目标延迟：LLVC 是 4800 样本一跳地产出，不给这点余量，回调就会一块一块地断
+  _zDelay = 4800;
+  if (!_in16 || !_out16 || !_nsBuf || !_zIn || !_zOut || !_zRing) {
+    rb_flog(@"inline：缓冲分配失败");
+    _running = NO;
+    return NO;
+  }
+
+  if (_shifter) rb_wsola_destroy(_shifter);
+  _shifter = rb_wsola_create(_sampleRate, (float)_pitch);
+  if (!_shifter) {
+    rb_flog(@"inline：WSOLA 创建失败");
+    _running = NO;
+    return NO;
+  }
+
+  if (_ns) {
+    rb_ns_destroy(_ns);
+    _ns = NULL;
+  }
+  _ns = rb_ns_create(_sampleRate);
+  if (_ns) {
+    rb_ns_set_enabled(_ns, _nsOn ? 1 : 0);
+    rb_ns_set_level(_ns, _nsLevel);
+  }
+
+  [self switchVoice:_voice];
+
+  _running = YES;
+
+#if RB_HAS_ZEGO_SDK
+  ZegoCustomAudioProcessConfig *cfg = [[ZegoCustomAudioProcessConfig alloc] init];
+  cfg.sampleRate = 48000;
+  cfg.channel = 1;
+  cfg.samples = 0;
+  [[ZegoExpressEngine sharedEngine] setCustomAudioProcessHandler:self];
+  [[ZegoExpressEngine sharedEngine] enableCustomAudioCaptureProcessing:YES config:cfg];
+  rb_flog(@"inline：已挂上 Zego 采集处理回调（48k 单声道，目标延迟 %.0fms）", _zDelay / 48.0);
+#else
+  rb_flog(@"inline：没有 Zego 原生头文件，挂不上采集回调");
+  _running = NO;
+  return NO;
+#endif
+  rb_log_footprint(@"inline 就绪");
+  return YES;
+}
+
+#if RB_HAS_ZEGO_SDK
+// Zego 采集回调：进来的永远是 16bit PCM。这里把它换成变声后的数据。
+// 注意：本回调在实时线程上，除了 memcpy 级别的活，别的都不要干。
+- (void)onProcessCapturedAudioData:(unsigned char *)data
+                        dataLength:(unsigned int)dataLength
+                             param:(ZegoAudioFrameParam *)param
+                         timestamp:(double)timestamp {
+  if (!_inline || !_running || data == NULL || dataLength < 2) return;
+  int sr = param ? (int)param.sampleRate : 0;
+  int ch = param ? (int)param.channel : 1;
+  if (ch < 1) ch = 1;
+  int16_t *pcm = (int16_t *)data;
+  int total = (int)(dataLength / sizeof(int16_t));
+  int frames = (ch > 1) ? total / ch : total;
+  if (frames <= 0) return;
+
+  if (_zCallbacks == 0 || sr != _zLastSampleRate || ch != _zLastChannel) {
+    rb_flog(@"inline：Zego 回调 采样率=%d 声道=%d 一次 %d 帧（%.0fms）",
+            sr, ch, frames, sr > 0 ? frames * 1000.0 / sr : 0.0);
+    _zLastSampleRate = sr;
+    _zLastChannel = ch;
+  }
+  _zCallbacks++;
+  if (sr > 0 && sr != _sampleRate) {
+    // 采样率对不上就原样放过：宁可不处理，也不能把声音搞成怪声
+    if (_zCallbacks % 500 == 0) {
+      rb_flog(@"inline：回调采样率 %d 与链路 %d 不一致，本帧原样放过", sr, _sampleRate);
+    }
+    return;
+  }
+
+  const int kChunk = 960; // 20ms @48k
+  for (int off = 0; off < frames; off += kChunk) {
+    int take = frames - off;
+    if (take > kChunk) take = kChunk;
+    for (int i = 0; i < take; i++) {
+      _zIn[i] = (float)pcm[(off + i) * ch] / 32768.0f;
+    }
+    [self handleFloats:_zIn frames:take];
+    [self popInlineOutput:_zOut count:take];
+    for (int i = 0; i < take; i++) {
+      int16_t v = _zOut[i];
+      if (ch == 1) {
+        pcm[off + i] = v;
+      } else {
+        for (int c = 0; c < ch; c++) pcm[(off + i) * ch + c] = v;
+      }
+    }
+  }
+}
+#endif
+
+- (void)pushInlineOutput:(const float *)src count:(int)n {
+  if (!_zRing || !src || n <= 0) return;
+  if (n > _zCap) {
+    src += (n - _zCap);
+    n = _zCap;
+  }
+  @synchronized(self) {
+    if (_zCount + n > _zCap) {
+      int drop = _zCount + n - _zCap;
+      if (drop > _zCount) drop = _zCount;
+      _zRead = (_zRead + drop) % _zCap;
+      _zCount -= drop;
+      _zUnderrun += drop;
+    }
+    int w = (_zRead + _zCount) % _zCap;
+    for (int i = 0; i < n; i++) {
+      _zRing[w] = src[i];
+      if (++w == _zCap) w = 0;
+    }
+    _zCount += n;
+  }
+}
+
+/// 恒延迟取数：缓冲不够 _zDelay 就先出静音，绝不把时间轴拉歪。
+- (int)popInlineOutput:(int16_t *)dst count:(int)n {
+  int got = 0;
+  @synchronized(self) {
+    if (_zRing && _zCount >= _zDelay + n) {
+      int r = _zRead;
+      for (int i = 0; i < n; i++) {
+        float v = _zRing[r];
+        if (++r == _zCap) r = 0;
+        if (v > 0.999f) v = 0.999f;
+        if (v < -0.999f) v = -0.999f;
+        dst[i] = (int16_t)(v * 32767.0f);
+      }
+      _zRead = r;
+      _zCount -= n;
+      got = n;
+      if (!_zLoggedFirstOut) {
+        _zLoggedFirstOut = YES;
+        rb_flog(@"inline：开始出变声后的声音（恒定延迟 %.0fms）", _zDelay / 48.0);
+      }
+    } else {
+      _zUnderrun += n;
+    }
+  }
+  if (got == 0) memset(dst, 0, (size_t)n * sizeof(int16_t));
+  return got;
 }
 
 - (BOOL)startEngine {
@@ -1139,6 +1384,15 @@ static int rb_perm_int(void) {
 
   [self feedSidetone:_out16 count:outFrames];
 
+  if (_inline) {
+    // inline：结果直接进延迟线，由 Zego 采集回调取走，不再走 Dart 中转
+    float tmp[1024];
+    int m = outFrames > 1024 ? 1024 : outFrames;
+    for (int i = 0; i < m; i++) tmp[i] = (float)_out16[i] / 32768.0f;
+    [self pushInlineOutput:tmp count:m];
+    return;
+  }
+
   NSData *payload = [NSData dataWithBytes:_out16
                                    length:(NSUInteger)outFrames * sizeof(int16_t)];
   // 原来投到 main queue：界面一帧卡住（列表滚动、弹窗动画），PCM 就排队，
@@ -1317,6 +1571,14 @@ static int rb_perm_int(void) {
         pcm[i] = (int16_t)(v * 32767.0f);
       }
       [self feedSidetone:pcm count:take];
+      if (_inline) {
+        // inline：写回延迟线，Zego 采集回调会把它当成"采集到的声音"发出去
+        float f[RB_FRAME_OUT];
+        for (int i = 0; i < take; i++) f[i] = (float)pcm[i] / 32768.0f;
+        [self pushInlineOutput:f count:take];
+        off += take;
+        continue;
+      }
       NSData *payload = [NSData dataWithBytes:pcm
                                        length:(NSUInteger)take * sizeof(int16_t)];
       FlutterMethodChannel *ch = _channel;
@@ -1333,6 +1595,21 @@ static int rb_perm_int(void) {
 
 - (void)stopEngine {
   rb_flog(@"stopEngine 开始");
+  if (_inline) {
+#if RB_HAS_ZEGO_SDK
+    @try {
+      ZegoCustomAudioProcessConfig *cfg = [[ZegoCustomAudioProcessConfig alloc] init];
+      cfg.sampleRate = 48000;
+      cfg.channel = 1;
+      cfg.samples = 0;
+      [[ZegoExpressEngine sharedEngine] enableCustomAudioCaptureProcessing:NO config:cfg];
+    } @catch (NSException *e) {
+      rb_flog(@"inline 关闭采集处理失败：%@", e.reason);
+    }
+#endif
+    rb_flog(@"inline：已关闭 Zego 采集处理回调");
+    _inline = NO;
+  }
   _playFmt = nil;
   if (_probePlayer) {
     @try { [_probePlayer stop]; } @catch (NSException *e) {}
@@ -1395,6 +1672,27 @@ static int rb_perm_int(void) {
   if (_out16) {
     free(_out16);
     _out16 = NULL;
+  }
+  if (_zIn) {
+    free(_zIn);
+    _zIn = NULL;
+  }
+  if (_zOut) {
+    free(_zOut);
+    _zOut = NULL;
+  }
+  @synchronized(self) {
+    if (_zRing) {
+      free(_zRing);
+      _zRing = NULL;
+    }
+    _zCap = 0;
+    _zRead = 0;
+    _zCount = 0;
+    _zDelay = 0;
+    _zUnderrun = 0;
+    _zCallbacks = 0;
+    _zLoggedFirstOut = NO;
   }
   @synchronized(self) {
     if (_pend) {
