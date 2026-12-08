@@ -12,15 +12,14 @@
 #include <math.h>
 #include <unistd.h>
 
-// v20：Zego 原生 SDK 头文件（由 zego_express_engine 这个 pod 提供）。
-// 有了它就能把变声挂到 SDK 自己的「采集处理回调」上，
-// 不再自建 AVAudioEngine —— 那才是"本机一跑引擎，Zego 就收不到对方"的根源。
-#if __has_include(<ZegoExpressEngine/ZegoExpressEngine.h>)
-#import <ZegoExpressEngine/ZegoExpressEngine.h>
-#define RB_HAS_ZEGO_SDK 1
-#else
-#define RB_HAS_ZEGO_SDK 0
-#endif
+// v20：变声不再自建 AVAudioEngine，改成挂到 Zego 自己的采集处理回调上。
+// 这里刻意不 import Zego 头文件、也不加 pod 依赖：
+//   rb_voice 一旦声明依赖 zego_express_engine，CocoaPods 会直接报
+//   "Pods-Runner has transitive dependencies that include statically linked binaries"。
+// 而我们用到的全是 Objective-C 消息（取 sharedEngine、设 handler、开关采集处理），
+// 运行时用 objc_msgSend 调就够，编译期不需要任何 Zego 符号。
+#import <objc/message.h>
+#import <objc/runtime.h>
 
 #define RB_FRAME_OUT 960 // 20ms @48k，Zego 自定义采集的标准帧长
 #define RB_WORK_CHUNK 4800
@@ -95,11 +94,7 @@ static void rb_log_footprint(NSString *tag) {
   rb_flog(@"内存%@ footprint=%.0fMB（iPhone XR 可用上限约 1.4GB）", tag, rb_footprint_mb());
 }
 
-#if RB_HAS_ZEGO_SDK
-@interface RbVoicePlugin () <ZegoCustomAudioProcessHandler>
-#else
 @interface RbVoicePlugin ()
-#endif
 - (void)handleFloats:(const float *)src frames:(int)frames;
 - (BOOL)startEngineWithSessionSetup:(BOOL)doSessionSetup;
 - (void)teardownEngineKeepModel;
@@ -194,6 +189,9 @@ static int rb_perm_int(void) {
   int _zUnderrun;        // 欠载插入的静音样本数
   float *_zIn;           // 回调里的输入临时缓冲（float）
   int16_t *_zOut;        // 回调里的输出临时缓冲
+  float *_zIn48;         // 对齐到 48k 后的输入（回调采样率不是 48k 时用）
+  int16_t *_zOut48;      // 处理完的 48k 结果，再折算回回调采样率
+  double _zResPhase;     // 非整数倍换算的相位
   int _zCallbacks;       // 回调次数，用于首帧/异常日志
   int _zLastSampleRate;  // 上次回调的采样率，变了就报一次
   int _zLastChannel;     // 上次回调的声道数
@@ -820,6 +818,74 @@ static int rb_perm_int(void) {
 // 回调在实时线程上，LLVC 一块要 22ms，不能在里面等，所以做一条延迟线：
 // 回调只负责「塞进去 / 取出来」，推理在 _rvcQueue 上异步跑，_zDelay 抹平抖动。
 
+// ---- 运行时拿 Zego 引擎（不 import 头文件、不链接符号）----
+static id rb_zego_engine(void) {
+  Class cls = NSClassFromString(@"ZegoExpressEngine");
+  if (!cls) return nil;
+  SEL sel = sel_registerName("sharedEngine");
+  if (![cls respondsToSelector:sel]) return nil;
+  return ((id (*)(id, SEL))objc_msgSend)(cls, sel);
+}
+
+static id rb_zego_process_config(int sampleRate, int channel) {
+  Class cls = NSClassFromString(@"ZegoCustomAudioProcessConfig");
+  if (!cls) return nil;
+  id obj = ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("new"));
+  if (!obj) return nil;
+  @try {
+    [obj setValue:@(sampleRate) forKey:@"sampleRate"];
+    [obj setValue:@(channel) forKey:@"channel"];
+    [obj setValue:@(0) forKey:@"samples"];
+  } @catch (NSException *e) {
+    rb_flog(@"inline：配置对象字段写不进去（%@），按默认值继续", e.reason);
+  }
+  return obj;
+}
+
+/// 把 self 挂成 Zego 的采集处理回调，并打开「采集前处理」
+- (BOOL)rb_attachZegoInlineHandler {
+  id engine = rb_zego_engine();
+  if (!engine) {
+    rb_flog(@"inline：拿不到 ZegoExpressEngine，挂不上回调");
+    return NO;
+  }
+  SEL setH = sel_registerName("setCustomAudioProcessHandler:");
+  if ([engine respondsToSelector:setH]) {
+    ((void (*)(id, SEL, id))objc_msgSend)(engine, setH, self);
+  }
+  SEL en = sel_registerName("enableCustomAudioCaptureProcessing:config:");
+  if (![engine respondsToSelector:en]) {
+    rb_flog(@"inline：Zego 不支持 enableCustomAudioCaptureProcessing，挂不上回调");
+    return NO;
+  }
+  id cfg = rb_zego_process_config(48000, 1);
+  if (!cfg) {
+    rb_flog(@"inline：拿不到 ZegoCustomAudioProcessConfig，挂不上回调");
+    return NO;
+  }
+  @try {
+    ((void (*)(id, SEL, BOOL, id))objc_msgSend)(engine, en, YES, cfg);
+  } @catch (NSException *e) {
+    rb_flog(@"inline：开采集处理抛异常 %@", e.reason);
+    return NO;
+  }
+  return YES;
+}
+
+- (void)rb_detachZegoInlineHandler {
+  id engine = rb_zego_engine();
+  if (!engine) return;
+  SEL en = sel_registerName("enableCustomAudioCaptureProcessing:config:");
+  id cfg = rb_zego_process_config(48000, 1);
+  if (cfg && [engine respondsToSelector:en]) {
+    @try {
+      ((void (*)(id, SEL, BOOL, id))objc_msgSend)(engine, en, NO, cfg);
+    } @catch (NSException *e) {
+      rb_flog(@"inline：关采集处理抛异常 %@", e.reason);
+    }
+  }
+}
+
 - (BOOL)startInlineEngine {
   if (_running && _inline) {
     if (_shifter) rb_wsola_set_pitch(_shifter, (float)_pitch);
@@ -845,13 +911,16 @@ static int rb_perm_int(void) {
   _nsBuf = (float *)calloc((size_t)_cap, sizeof(float));
   _zIn = (float *)calloc(4096, sizeof(float));
   _zOut = (int16_t *)calloc(4096, sizeof(int16_t));
+  _zIn48 = (float *)calloc(16384, sizeof(float));
+  _zOut48 = (int16_t *)calloc(16384, sizeof(int16_t));
+  _zResPhase = 0.0;
   _zCap = 48000; // 1 秒
   _zRing = (float *)calloc((size_t)_zCap, sizeof(float));
   _zRead = 0;
   _zCount = 0;
   // 50ms 目标延迟：LLVC 是 4800 样本一跳地产出，不给这点余量，回调就会一块一块地断
   _zDelay = 4800;
-  if (!_in16 || !_out16 || !_nsBuf || !_zIn || !_zOut || !_zRing) {
+  if (!_in16 || !_out16 || !_nsBuf || !_zIn || !_zOut || !_zRing || !_zIn48 || !_zOut48) {
     rb_flog(@"inline：缓冲分配失败");
     _running = NO;
     return NO;
@@ -879,74 +948,139 @@ static int rb_perm_int(void) {
 
   _running = YES;
 
-#if RB_HAS_ZEGO_SDK
-  ZegoCustomAudioProcessConfig *cfg = [[ZegoCustomAudioProcessConfig alloc] init];
-  cfg.sampleRate = 48000;
-  cfg.channel = 1;
-  cfg.samples = 0;
-  [[ZegoExpressEngine sharedEngine] setCustomAudioProcessHandler:self];
-  [[ZegoExpressEngine sharedEngine] enableCustomAudioCaptureProcessing:YES config:cfg];
+  if (![self rb_attachZegoInlineHandler]) {
+    rb_flog(@"inline：挂不上 Zego 采集回调（拿不到 ZegoExpressEngine / 配置对象）");
+    _running = NO;
+    return NO;
+  }
   rb_flog(@"inline：已挂上 Zego 采集处理回调（48k 单声道，目标延迟 %.0fms）", _zDelay / 48.0);
-#else
-  rb_flog(@"inline：没有 Zego 原生头文件，挂不上采集回调");
-  _running = NO;
-  return NO;
-#endif
   rb_log_footprint(@"inline 就绪");
   return YES;
 }
 
-#if RB_HAS_ZEGO_SDK
 // Zego 采集回调：进来的永远是 16bit PCM。这里把它换成变声后的数据。
 // 注意：本回调在实时线程上，除了 memcpy 级别的活，别的都不要干。
 - (void)onProcessCapturedAudioData:(unsigned char *)data
                         dataLength:(unsigned int)dataLength
-                             param:(ZegoAudioFrameParam *)param
+                             param:(id)param
                          timestamp:(double)timestamp {
   if (!_inline || !_running || data == NULL || dataLength < 2) return;
-  int sr = param ? (int)param.sampleRate : 0;
-  int ch = param ? (int)param.channel : 1;
-  if (ch < 1) ch = 1;
+  if (_zLastSampleRate == 0) {
+    // 只问一次：KVC 有开销，不能每帧都做
+    int sr = 48000, ch = 1;
+    @try {
+      if (param) {
+        id v = [param valueForKey:@"sampleRate"];
+        if (v) sr = [v intValue];
+        id c = [param valueForKey:@"channel"];
+        if (c) ch = [c intValue];
+      }
+    } @catch (NSException *e) {
+    }
+    if (ch < 1) ch = 1;
+    _zLastSampleRate = sr;
+    _zLastChannel = ch;
+    rb_flog(@"inline：Zego 回调 采样率=%d 声道=%d（之后按这个解析）", sr, ch);
+  }
+  int sr = _zLastSampleRate;
+  int ch = _zLastChannel;
   int16_t *pcm = (int16_t *)data;
   int total = (int)(dataLength / sizeof(int16_t));
   int frames = (ch > 1) ? total / ch : total;
   if (frames <= 0) return;
 
-  if (_zCallbacks == 0 || sr != _zLastSampleRate || ch != _zLastChannel) {
-    rb_flog(@"inline：Zego 回调 采样率=%d 声道=%d 一次 %d 帧（%.0fms）",
-            sr, ch, frames, sr > 0 ? frames * 1000.0 / sr : 0.0);
-    _zLastSampleRate = sr;
-    _zLastChannel = ch;
+  if (_zCallbacks == 0) {
+    rb_flog(@"inline：首帧 %d 帧（%.0fms）", frames, sr > 0 ? frames * 1000.0 / sr : 0.0);
   }
   _zCallbacks++;
-  if (sr > 0 && sr != _sampleRate) {
-    // 采样率对不上就原样放过：宁可不处理，也不能把声音搞成怪声
-    if (_zCallbacks % 500 == 0) {
-      rb_flog(@"inline：回调采样率 %d 与链路 %d 不一致，本帧原样放过", sr, _sampleRate);
+  // ---- 采样率对齐 ----
+  // Zego 内部采集不保证 48k（可能按 16k 出回调），而整条变声链路是 48k。
+  // 整数倍换算最省事也最准：16k 每个样本重复 3 次 → 48k，回程每 3 个取 1 个，
+  // 等于原样还原，不会因为插值把语音磨糊。非整数倍（44100）走相位插值。
+  const int kChunk = 960; // 20ms @48k
+  const int cap48 = 16384;
+  int n48 = 0;
+  if (sr == 48000) {
+    n48 = frames;
+    if (n48 > cap48) return;
+    for (int i = 0; i < n48; i++) _zIn48[i] = (float)pcm[i * ch] / 32768.0f;
+  } else if (sr > 0 && 48000 % sr == 0) {
+    int R = 48000 / sr;
+    n48 = frames * R;
+    if (n48 > cap48) return;
+    for (int i = 0; i < frames; i++) {
+      float v = (float)pcm[i * ch] / 32768.0f;
+      for (int r = 0; r < R; r++) _zIn48[i * R + r] = v;
     }
+  } else if (sr > 0) {
+    // 非整数倍：相位累加 + 线性插值
+    double step = (double)sr / 48000.0;
+    n48 = (int)((frames - _zResPhase) / step) + 1;
+    if (n48 <= 0 || n48 > cap48) return;
+    for (int k = 0; k < n48; k++) {
+      double pos = _zResPhase + k * step;
+      int i0 = (int)pos;
+      double fr = pos - i0;
+      int i1 = i0 + 1 < frames ? i0 + 1 : frames - 1;
+      float a = (float)pcm[i0 * ch] / 32768.0f;
+      float b = (float)pcm[i1 * ch] / 32768.0f;
+      _zIn48[k] = (float)(a + (b - a) * fr);
+    }
+    _zResPhase = _zResPhase + n48 * step - frames;
+    if (_zResPhase < 0) _zResPhase = 0;
+  } else {
     return;
   }
 
-  const int kChunk = 960; // 20ms @48k
-  for (int off = 0; off < frames; off += kChunk) {
-    int take = frames - off;
+  // 处理：48k 分块喂进去，再从延迟线取出 48k 结果
+  int produced = 0;
+  for (int off = 0; off < n48; off += kChunk) {
+    int take = n48 - off;
     if (take > kChunk) take = kChunk;
-    for (int i = 0; i < take; i++) {
-      _zIn[i] = (float)pcm[(off + i) * ch] / 32768.0f;
-    }
-    [self handleFloats:_zIn frames:take];
-    [self popInlineOutput:_zOut count:take];
-    for (int i = 0; i < take; i++) {
+    [self handleFloats:_zIn48 + off frames:take];
+    [self popInlineOutput:_zOut48 + off count:take];
+    produced = off + take;
+  }
+  (void)produced;
+
+  // 回程：48k → 回调采样率
+  if (sr == 48000) {
+    for (int i = 0; i < frames; i++) _zOut[i] = _zOut48[i];
+    int outN = frames;
+    for (int i = 0; i < outN; i++) {
       int16_t v = _zOut[i];
       if (ch == 1) {
-        pcm[off + i] = v;
+        pcm[i] = v;
       } else {
-        for (int c = 0; c < ch; c++) pcm[(off + i) * ch + c] = v;
+        for (int c = 0; c < ch; c++) pcm[i * ch + c] = v;
+      }
+    }
+  } else if (48000 % sr == 0) {
+    int R = 48000 / sr;
+    for (int i = 0; i < frames; i++) {
+      int16_t v = _zOut48[i * R];
+      if (ch == 1) {
+        pcm[i] = v;
+      } else {
+        for (int c = 0; c < ch; c++) pcm[i * ch + c] = v;
+      }
+    }
+  } else {
+    // 非整数倍回程：同样按相位取最近点
+    double step = (double)sr / 48000.0;
+    int max48 = produced > 0 ? produced : 0;
+    for (int i = 0; i < frames; i++) {
+      int k = (int)(i / step);
+      if (k >= max48) k = max48 > 0 ? max48 - 1 : 0;
+      int16_t v = _zOut48[k];
+      if (ch == 1) {
+        pcm[i] = v;
+      } else {
+        for (int c = 0; c < ch; c++) pcm[i * ch + c] = v;
       }
     }
   }
 }
-#endif
 
 - (void)pushInlineOutput:(const float *)src count:(int)n {
   if (!_zRing || !src || n <= 0) return;
@@ -1596,17 +1730,7 @@ static int rb_perm_int(void) {
 - (void)stopEngine {
   rb_flog(@"stopEngine 开始");
   if (_inline) {
-#if RB_HAS_ZEGO_SDK
-    @try {
-      ZegoCustomAudioProcessConfig *cfg = [[ZegoCustomAudioProcessConfig alloc] init];
-      cfg.sampleRate = 48000;
-      cfg.channel = 1;
-      cfg.samples = 0;
-      [[ZegoExpressEngine sharedEngine] enableCustomAudioCaptureProcessing:NO config:cfg];
-    } @catch (NSException *e) {
-      rb_flog(@"inline 关闭采集处理失败：%@", e.reason);
-    }
-#endif
+    [self rb_detachZegoInlineHandler];
     rb_flog(@"inline：已关闭 Zego 采集处理回调");
     _inline = NO;
   }
@@ -1681,6 +1805,15 @@ static int rb_perm_int(void) {
     free(_zOut);
     _zOut = NULL;
   }
+  if (_zIn48) {
+    free(_zIn48);
+    _zIn48 = NULL;
+  }
+  if (_zOut48) {
+    free(_zOut48);
+    _zOut48 = NULL;
+  }
+  _zResPhase = 0.0;
   @synchronized(self) {
     if (_zRing) {
       free(_zRing);
