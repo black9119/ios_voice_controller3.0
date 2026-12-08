@@ -192,7 +192,12 @@ static int rb_perm_int(void) {
   float *_zIn48;         // 对齐到 48k 后的输入（回调采样率不是 48k 时用）
   int16_t *_zOut48;      // 处理完的 48k 结果，再折算回回调采样率
   double _zResPhase;     // 非整数倍换算的相位
-  double _zOutGain;      // 变声输出电平归一增益（慢速自适应）
+  double _zOutGain;      // 变声输出电平归一目标增益（块级）
+  double _zOutGainSm;    // 逐样本平滑后的实际增益（防止增益台阶变成"电流声"）
+  float _zPrevTail;      // 上一次输出的最后一个样本，用于 underrun 淡出/淡入
+  BOOL _zWasUnderrun;    // 上一块是不是断流（用来做淡入）
+  int _zUnderrunEvents;  // 断流次数（不是样本数），用来自适应加延迟
+  BOOL _zRouteObserverOn;
   int _zCallbacks;       // 回调次数，用于首帧/异常日志
   int _zLastSampleRate;  // 上次回调的采样率，变了就报一次
   int _zLastChannel;     // 上次回调的声道数
@@ -213,6 +218,13 @@ static int rb_perm_int(void) {
   instance->_engineQueue = dispatch_queue_create("rb_voice.engine", DISPATCH_QUEUE_SERIAL);
   instance->_pcmQueue = dispatch_queue_create("rb_voice.pcm", DISPATCH_QUEUE_SERIAL);
   NSSetUncaughtExceptionHandler(&rb_uncaught_handler);
+  // 路由监听：蓝牙/有线耳机插拔会换时钟域和采样率，必须知道，
+  // 否则旧缓冲的数据和新路的数据拼在一起，接缝处必爆音。
+  [[NSNotificationCenter defaultCenter] addObserver:instance
+                                           selector:@selector(rb_onRouteChange:)
+                                               name:AVAudioSessionRouteChangeNotification
+                                             object:nil];
+  instance->_zRouteObserverOn = YES;
   rb_flog(@"=== 插件注册 pid=%d ===", (int)getpid());
   rb_log_footprint(@"启动");
   [registrar addMethodCallDelegate:instance channel:channel];
@@ -673,6 +685,37 @@ static int rb_perm_int(void) {
   }
 }
 
+/// 路由变化（插拔耳机、连上蓝牙、拔掉线）：换设备等于换时钟域，
+/// 旧缓冲里的数据已经不能用了，必须丢掉并对齐。
+- (void)rb_onRouteChange:(NSNotification *)note {
+  NSInteger reason = 0;
+  id r = note.userInfo[AVAudioSessionRouteChangeReasonKey];
+  if (r) reason = [r integerValue];
+  NSString *route = [self routeDescription];
+  AVAudioSession *ses = [AVAudioSession sharedInstance];
+  BOOL bt = [route containsString:@"Bluetooth"];
+  BOOL wired = [route containsString:@"Headset"] || [route containsString:@"Headphone"] ||
+               [route containsString:@"LineOut"];
+  rb_flog(@"路由变化 reason=%ld 新路由=[%@] 会话率=%.0f 蓝牙=%d 有线耳机=%d 引擎=%d",
+          (long)reason, route, ses.sampleRate, (int)bt, (int)wired, (int)_running);
+  @synchronized(self) {
+    if (_zRing) {
+      _zRead = 0;
+      _zCount = 0;
+      _zPrevTail = 0.0f;
+      _zWasUnderrun = YES;
+    }
+    // 蓝牙链路抖动比有线大，延迟线至少要 90ms，否则一路断字
+    if (bt && _zDelay < 4320) {
+      _zDelay = 4320;
+    }
+  }
+  if (bt) {
+    rb_flog(@"蓝牙通话耳机已接管：变声链路本身是 16k 模型，变声带宽不受影响；"
+             "A 的声音会被降到 16k（像电话），端到端多 100~150ms，属正常");
+  }
+}
+
 /// 会话采样率不是 48000 就重启一次会话换回来。
 /// 采集链路（尤其 LLVC 的 48k↔16k 重采样）是按 48k 写死的，跑在 44.1k 上
 /// 音色会整体降 1.4 个半音，20ms 一帧也会变成 21.8ms。
@@ -944,6 +987,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zOut48 = (int16_t *)calloc(16384, sizeof(int16_t));
   _zResPhase = 0.0;
   _zOutGain = 1.0;
+  _zOutGainSm = 1.0;
+  _zPrevTail = 0.0f;
+  _zWasUnderrun = NO;
+  _zUnderrunEvents = 0;
   _zCap = 48000; // 1 秒
   _zRing = (float *)calloc((size_t)_zCap, sizeof(float));
   _zRead = 0;
@@ -1080,6 +1127,20 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     return;
   }
 
+  // 自适应延迟：一旦发生断流（推理偶发慢于 26ms），把延迟线临时加长 20ms，
+  // 最多加到 120ms。宁可略慢，也不要一块一块地断——断流是"电流声"的另一个来源。
+  {
+    static int sLastUnderrunEvents = 0;
+    if (_zUnderrunEvents != sLastUnderrunEvents) {
+      sLastUnderrunEvents = _zUnderrunEvents;
+      if (_zDelay < 5760) {
+        _zDelay += 960;
+        rb_flog(@"inline：检测到断流(第%d次)，延迟线放宽到 %.0fms", _zUnderrunEvents,
+                _zDelay / 48.0);
+      }
+    }
+  }
+
   // 处理：48k 分块喂进去，再从延迟线取出 48k 结果
   int produced = 0;
   for (int off = 0; off < n48; off += kChunk) {
@@ -1143,16 +1204,18 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   double rms = 0.0;
   for (int i = 0; i < n; i++) rms += (double)src[i] * (double)src[i];
   rms = sqrt(rms / (double)n);
-  if (rms > 1e-5) {
+  // 只在真的有人声时调增益：静音块（低于 -50dBFS）保持原增益，
+  // 否则会把 LLVC 的残余底噪一路放大，听起来就是持续的"沙沙电流声"。
+  if (rms > 0.003) {
     double want = 0.125 / rms; // 目标 RMS 0.125 ≈ -18 dBFS
-    if (want > 6.0) want = 6.0;
-    if (want < 0.5) want = 0.5;
-    _zOutGain = _zOutGain * 0.75 + want * 0.25;
-    if (_zOutGain > 6.0) _zOutGain = 6.0;
-    if (_zOutGain < 0.5) _zOutGain = 0.5;
+    if (want > 3.5) want = 3.5;
+    if (want < 0.6) want = 0.6;
+    _zOutGain = _zOutGain * 0.8 + want * 0.2;
+    if (_zOutGain > 3.5) _zOutGain = 3.5;
+    if (_zOutGain < 0.6) _zOutGain = 0.6;
     static int sGainLog = 0;
     if (++sGainLog % 512 == 0) {
-      rb_flog(@"inline 输出归一 块RMS=%.1f dBFS 增益=%.2f（%.1f dB）",
+      rb_flog(@"inline 输出归一 块RMS=%.1f dBFS 目标增益=%.2f（%.1f dB）",
               20.0 * log10(rms > 1e-7 ? rms : 1e-7), _zOutGain,
               20.0 * log10(_zOutGain));
     }
@@ -1167,8 +1230,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _zUnderrun += drop;
     }
     int w = (_zRead + _zCount) % _zCap;
-    double g = _zOutGain;
+    // 逐样本一阶平滑（时间常数约 25ms）。原来是"每个块直接换一个增益"，
+    // 块长 100ms、增益能跳 5 倍，听感就是"滋啦滋啦"的电流声/抽气声。
     for (int i = 0; i < n; i++) {
+      _zOutGainSm += (_zOutGain - _zOutGainSm) * 0.0008;
+      double g = _zOutGainSm;
       double v = (double)src[i] * g;
       if (v > 0.98) v = 0.98;
       if (v < -0.98) v = -0.98;
@@ -1195,15 +1261,40 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _zRead = r;
       _zCount -= n;
       got = n;
+      // 从断流里恢复：头 6ms 从上一个样本淡入，避免波形硬接造成的"咔哒"。
+      // 断流多、恢复得多，一串咔哒听在耳朵里就是"电流声"。
+      if (_zWasUnderrun) {
+        _zWasUnderrun = NO;
+        int fade = n < 288 ? n : 288;
+        for (int i = 0; i < fade; i++) {
+          float a = (float)i / (float)fade;
+          float v = _zPrevTail * (1.0f - a) + (float)dst[i] * a;
+          if (v > 0.999f) v = 0.999f;
+          if (v < -0.999f) v = -0.999f;
+          dst[i] = (int16_t)(v * 32767.0f);
+        }
+      }
+      _zPrevTail = (float)dst[n - 1] / 32767.0f;
       if (!_zLoggedFirstOut) {
         _zLoggedFirstOut = YES;
         rb_flog(@"inline：开始出变声后的声音（恒定延迟 %.0fms）", _zDelay / 48.0);
       }
     } else {
       _zUnderrun += n;
+      _zUnderrunEvents++;
+      _zWasUnderrun = YES;
     }
   }
-  if (got == 0) memset(dst, 0, (size_t)n * sizeof(int16_t));
+  if (got == 0) {
+    // 断流：不直接塞零（零和上一块的尾部接不上，每断一次就是一声"啪"），
+    // 改成从上一个样本线性衰减到 0。
+    float tail = _zPrevTail;
+    for (int i = 0; i < n; i++) {
+      float a = 1.0f - (float)(i + 1) / (float)n;
+      dst[i] = (int16_t)(tail * a * 32767.0f);
+    }
+    _zPrevTail = 0.0f;
+  }
   return got;
 }
 
@@ -1378,11 +1469,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     double target = 0.10; // -20 dBFS
     double g = target / rms;
     if (g < 0.5) g = 0.5;
-    // 真机采集电平只有 -35 dBFS 左右（远低于训练语料），补偿上限给到 8 倍(+18dB)，
-    // 否则模型吃的是低电平信号，出来的音色发毛发电。
-    if (g > 8.0) g = 8.0;
+    // 补偿上限从 8 倍(+18dB) 收到 3 倍(+9.5dB)：8 倍是拿"听得见"换"底噪一起放大"，
+    // 模型吃进抬了 18dB 的底噪，出来就是持续的电流声。
+    if (g > 3.0) g = 3.0;
     if (_agcGain < 0.01) _agcGain = g;
-    _agcGain += (g - _agcGain) * 0.05;
+    _agcGain += (g - _agcGain) * 0.12;
   }
   float gg = (_agcGain > 0.01) ? (float)_agcGain : 1.0f;
   for (int i = 0; i < n; i++) {
@@ -1915,6 +2006,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 }
 
 - (void)dealloc {
+  if (_zRouteObserverOn) {
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                    name:AVAudioSessionRouteChangeNotification
+                                                  object:nil];
+    _zRouteObserverOn = NO;
+  }
   [self stopEngine];
 }
 
