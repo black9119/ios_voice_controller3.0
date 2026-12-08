@@ -46,6 +46,7 @@ class ZegoService {
 
   /// 正在拉取的远端流，避免重复开拉
   final Set<String> _playingStreams = <String>{};
+  bool _roomJoined = false; // 是否真的在房间里，loginRoom 幂等判断用
 
   /// 收到 B 端发来的指令（忙音 / 空号）
   void Function(String action)? onCommandReceived;
@@ -79,15 +80,27 @@ class ZegoService {
       appSign: Globals.zegoAppSign,
     );
     await ZegoExpressEngine.createEngineWithProfile(profile);
-    _initialized = true;
-    await _tuneAudio();
 
-    // 静态回调：必须通过类名赋值，且要在引擎创建之后注册
+    // 静态回调必须紧跟着 createEngine 注册，并且绝对不能排在"调音频参数"后面：
+    // _tuneAudio() 里全是各平台/版本支持度不一的 Zego API，任何一个抛异常，
+    // 原来的写法会带着 _initialized=true 半途退出——回调再也不会注册，
+    // 于是 onRoomStreamUpdate 永远不来，两端都拉不到流，表现为
+    // 「整个 App 一次都没声音，只有重启才能恢复」，而且日志里看不出原因。
     ZegoExpressEngine.onRoomExtraInfoUpdate = _onRoomExtraInfoUpdate;
     ZegoExpressEngine.onRoomStreamUpdate = _onRoomStreamUpdate;
     ZegoExpressEngine.onPublisherStateUpdate = _onPublisherStateUpdate;
     ZegoExpressEngine.onPlayerStateUpdate = _onPlayerStateUpdate;
     ZegoExpressEngine.onPlayerRecvAudioFirstFrame = _onPlayerRecvAudioFirstFrame;
+
+    // 音频参数调优失败不该拦住房登录/通话，只记录
+    try {
+      await _tuneAudio();
+    } catch (e) {
+      debugPrint('[Zego] 音频参数调优失败（继续）: $e');
+      RbVoice.instance.logf('Zego 音频参数调优失败（继续）: $e');
+    }
+    // 放在最后：中途任何一步抛异常，下次进来还能重新走完整个初始化
+    _initialized = true;
   }
 
   /// 真正收到对方第一帧音频才会回调。
@@ -300,6 +313,16 @@ class ZegoService {
 
   Future<void> loginRoom(String userId) async {
     await init();
+    // 幂等：同一房间重复 loginRoom 会被 SDK 当成"先退再登"，正在推/拉的流
+    // 会被掐断。页面重建、二次进入通话页都会走到这里，所以在这里挡住。
+    if (_userId == userId && _roomJoined) {
+      debugPrint('[Zego] 已在房间 $_userId，跳过重复登录');
+      return;
+    }
+    if (_roomJoined) {
+      // 换身份（同一台机切 A/B）时先干净退出，避免两套身份互相踢
+      await logoutRoom();
+    }
     _userId = userId;
     final ZegoUser user = ZegoUser.id(userId);
     final ZegoRoomConfig config = ZegoRoomConfig.defaultConfig();
@@ -308,6 +331,7 @@ class ZegoService {
       user,
       config: config,
     );
+    _roomJoined = true;
     RbVoice.instance
         .logf('Zego 已登录房间=${Globals.zegoRoomId} 我=$userId 我的流=${Globals.zegoRoomId}_$userId');
   }
@@ -780,6 +804,7 @@ class ZegoService {
       await _stopPlay(id);
     }
     _userId = '';
+    _roomJoined = false;
     try {
       await ZegoExpressEngine.instance.logoutRoom(Globals.zegoRoomId);
     } catch (e) {
