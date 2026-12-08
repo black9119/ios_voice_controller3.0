@@ -19,6 +19,14 @@ class ZegoService {
 
   static const String _signalKey = 'call_signal';
 
+  /// v19 自检用：接听后先跑这么多秒「原声」（完全不启本机引擎），到点再切变声链路。
+  /// 目的：在同一通电话里做 A/B 对照，一次就能证明「本机引擎在跑 → 收不到对方」。
+  /// 改回 0 即恢复「接听即变声」的正常行为。
+  static const int voiceDeferSeconds = 12;
+
+  /// 当前所处阶段，会打进声浪日志，方便事后按时间切片对照
+  static String diagStage = '未开始';
+
   bool _initialized = false;
   String _userId = '';
   String _streamId = '';
@@ -208,7 +216,7 @@ class ZegoService {
           if (now - _silentSince > 8000 && now - _lastSilentWarn > 15000) {
             _lastSilentWarn = now;
             RbVoice.instance.logf(
-                '对方流持续静音 ${((now - _silentSince) / 1000).toStringAsFixed(0)}s：'
+                '[阶段=$diagStage] 对方流持续静音 ${((now - _silentSince) / 1000).toStringAsFixed(0)}s：'
                 '问题在对方发送端（麦克风权限/静音键/对方 App 采集没起来），不是本机播放');
           }
         } else {
@@ -217,7 +225,7 @@ class ZegoService {
         if (now - _lastLevelLog < 2000) return;
         _lastLevelLog = now;
         RbVoice.instance.logf(
-            '右侧声浪 ${kv.key}=${kv.value.toStringAsFixed(1)}（0 表示收到的是静音）');
+            '[阶段=$diagStage] 右侧声浪 ${kv.key}=${kv.value.toStringAsFixed(1)}（0 表示收到的是静音）');
       };
       // 上行声浪：本机采集/推出去的能量。这一条是判断"到底谁没出声"的关键：
       // 右侧=0 且自己上行也=0 → 两边都没发；右侧=0 但自己上行>0 → 对方接收侧的问题。
@@ -226,7 +234,7 @@ class ZegoService {
         if (now - _lastCapLog < 2000) return;
         _lastCapLog = now;
         RbVoice.instance.logf(
-            '上行声浪 ${level.toStringAsFixed(1)}（0 表示本机没采集到声音/没推出去）');
+            '[阶段=$diagStage] 上行声浪 ${level.toStringAsFixed(1)}（0 表示本机没采集到声音/没推出去）');
       };
       ZegoExpressEngine.instance
           .startSoundLevelMonitor(config: ZegoSoundLevelConfig(200, false));
@@ -332,7 +340,9 @@ class ZegoService {
         RbVoice.instance.logf('音频快照失败: $e');
       }
       _startLevelMonitor();
-      if (Globals.useNativeVoice) {
+      // v19 自检：开了变声开关也先按住，前 N 秒走原声，到点再切（见下面的延时任务）
+      final bool deferVoice = Globals.useNativeVoice && voiceDeferSeconds > 0;
+      if (Globals.useNativeVoice && !deferVoice) {
         // 2.0：自定义采集。enableCustomAudioIO 必须在 startPublishingStream 之前
         await _startNativeCapture();
       } else {
@@ -343,7 +353,10 @@ class ZegoService {
             .setAudioSource(ZegoAudioSourceType.Microphone);
         await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
         await ZegoExpressEngine.instance.muteMicrophone(false);
-        RbVoice.instance.logf('Zego: 采集源=Microphone（系统麦），静音=false');
+        diagStage = '原声(引擎关)';
+        if (!Globals.useNativeVoice) {
+          RbVoice.instance.logf('Zego: 采集源=Microphone（系统麦），静音=false');
+        }
       }
       RbVoice.instance.logf('Zego: 准备 startPublishingStream $streamId');
       await ZegoExpressEngine.instance.startPublishingStream(streamId);
@@ -363,6 +376,25 @@ class ZegoService {
       }
       debugPrint('[Zego] 开始推流 $streamId');
       await _reapplyVoice();
+
+      // v19 自检：同一通电话里做 A/B 对照。
+      // 0~N 秒：完全不启本机引擎（纯 Zego 链路）；N 秒后：启引擎 + 切自定义采集。
+      // 如果 B 的「右侧声浪」在前一段非零、后一段掉回 0，就等于在真机上证明了
+      // 「本机 AVAudioEngine 一跑，Zego 就收不到对方」这条相关性。
+      if (deferVoice) {
+        voiceFallbackReason = '自检包：前 $voiceDeferSeconds 秒原声，之后自动切变声';
+        RbVoice.instance.logf(
+            '自检：前 $voiceDeferSeconds 秒走原声（本机引擎不启），到点再切变声链路');
+        Future<void>.delayed(Duration(seconds: voiceDeferSeconds), () async {
+          if (!_publishing) return;
+          diagStage = '变声(引擎开)';
+          RbVoice.instance.logf('自检：$voiceDeferSeconds 秒到，启引擎并切自定义采集');
+          await _startNativeCapture();
+          RbVoice.instance.logf(
+              '自检：切换完成 自定义采集=$_customCapture 引擎率=$_nativeSampleRate '
+              '回退原因=${voiceFallbackReason ?? '无'}');
+        });
+      }
 
       // 接听侧自检：拉流是靠 onRoomStreamUpdate 回调触发的，一旦这个回调没来
       // （时序/重入问题），B 就会一句都听不到 A，而界面上完全看不出异常。
@@ -475,6 +507,7 @@ class ZegoService {
       //  3) 抢会话时 AVFAudio 抛 _engine->IsRunning()，进程 SIGABRT（v16 现场）。
       // 这台机器本来就不需要变声，交回 Zego 自带麦克风 + Zego 自己的会话管理最稳。
       voiceFallbackReason = '本机系统不支持端侧变声（需要 iOS 18），这一通是原声';
+      diagStage = '原声(引擎关)';
       RbVoice.instance.logf('低版本：本机不启采集引擎，直接走 Zego 自带麦克风');
       _customCapture = false;
       try {
@@ -522,6 +555,7 @@ class ZegoService {
           await ZegoExpressEngine.instance.setAudioSource(ZegoAudioSourceType.Custom);
       RbVoice.instance.logf('Zego 采集源设为自定义（内部渲染保留）ret=$srcRet');
       _customCapture = true;
+      diagStage = '变声(引擎开)';
       debugPrint('[RbVoice] 采集启动 rate=$_nativeSampleRate voice=${Globals.voiceModel}');
     } catch (e) {
       _customCapture = false;

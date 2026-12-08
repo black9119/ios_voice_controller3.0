@@ -60,6 +60,8 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
+            MARKETING_VERSION=19.0 \
+            CURRENT_PROJECT_VERSION=19 \
             ENABLE_USER_SCRIPT_SANDBOXING=NO
 
       - name: Build unsigned IPA
