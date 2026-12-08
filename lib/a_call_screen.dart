@@ -44,6 +44,7 @@ class _ACallScreenState extends State<ACallScreen> {
 
   int _seconds = 0;
   Timer? _timer;
+  Timer? _ringTimer; // 振铃超时：对端不在线/没接听时必须自己收场
 
   @override
   void initState() {
@@ -54,10 +55,26 @@ class _ACallScreenState extends State<ACallScreen> {
   Future<void> _startCall() async {
     _zego.onSignalReceived = _onSignal;
     _zego.onCommandReceived = _onCommand;
-    await _zego.loginRoom('A_User');
-    await _zego.send(<String, dynamic>{
-      'type': 'invite',
-      'number': widget.number,
+    try {
+      await _zego.loginRoom('A_User');
+      await _zego.send(<String, dynamic>{
+        'type': 'invite',
+        'number': widget.number,
+      });
+    } catch (e) {
+      // 登录/发信号失败以前会变成未捕获异常，界面永远停在「正在呼叫…」，
+      // 除了杀 App 没有别的出路。这里直接收场并给一声忙音。
+      debugPrint('[A] 拨打失败: $e');
+      await _finish(playBusy: true);
+      return;
+    }
+    // 45 秒没人接就自己结束（真实电话 30~60 秒）。B 端没装、没网、
+    // 或者人不在手机旁时，A 端否则会无限停在「正在呼叫…」。
+    _ringTimer?.cancel();
+    _ringTimer = Timer(const Duration(seconds: 45), () {
+      if (_connected || _ended) return;
+      debugPrint('[A] 振铃超时 45 秒无人接听，自动结束');
+      _finish(playBusy: true);
     });
   }
 
@@ -67,6 +84,7 @@ class _ACallScreenState extends State<ACallScreen> {
     if (type == 'accept') {
       if (_connected) return;
       _connected = true;
+      _ringTimer?.cancel();
       _startTimer();
       if (mounted) setState(() {});
       _zego.startPublish(); // 对方接听：推自己的麦克风流
@@ -114,6 +132,7 @@ class _ACallScreenState extends State<ACallScreen> {
     if (_ended) return;
     _ended = true;
     _timer?.cancel();
+    _ringTimer?.cancel();
     await Globals.updateCallRecord(
       widget.recordId,
       duration: _seconds,
@@ -134,6 +153,7 @@ class _ACallScreenState extends State<ACallScreen> {
   @override
   void dispose() {
     _timer?.cancel();
+    _ringTimer?.cancel();
     AudioManager().stop();
     _zego.stopPublish();
     _zego.onSignalReceived = null;

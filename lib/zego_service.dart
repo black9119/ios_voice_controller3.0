@@ -589,6 +589,21 @@ class ZegoService {
       } catch (e) {
         debugPrint('[RbVoice] 切回 Zego 自带麦克风失败: $e');
       }
+      // A 端锁定的需求是「一律原声」。Zego 自带的变声器是单例状态，
+      // 只要历史上有过一次 setVoiceChangerPresetParam，_reapplyVoice 就会在
+      // 每通电话把它重新叠到上行人声上 —— A 端就会莫名其妙被抬了音调。
+      // 走这条分支时（A 端 / 本机采集没起来）显式关干净。
+      _voicePreset = null;
+      _voicePitch = null;
+      try {
+        await ZegoExpressEngine.instance
+            .setVoiceChangerPreset(ZegoVoiceChangerPreset.None);
+        await ZegoExpressEngine.instance
+            .setVoiceChangerParam(ZegoVoiceChangerParam(0.0));
+        RbVoice.instance.logf('已关闭 Zego 内置变声（本机走原声链路）');
+      } catch (e) {
+        debugPrint('[Zego] 关闭内置变声失败: $e');
+      }
       return;
     }
     // 兜底：通话里只有 LLVC 能实时用。RVC 要凑满 2.32 秒才出声，选了 RVC 音色
