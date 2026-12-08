@@ -198,6 +198,9 @@ static int rb_perm_int(void) {
   BOOL _zWasUnderrun;    // 上一块是不是断流（用来做淡入）
   int _zUnderrunEvents;  // 断流次数（不是样本数），用来自适应加延迟
   int _zUnderrunSeen;    // 上一次已处理到的断流次数（原来是 static，会跨通话串味）
+  int _zDelayBase;       // 本路由下的目标延迟（自适应加长前的基准），降回来用
+  double _zLastUnderrunAt; // 最近一次真断流的时刻（秒），5 秒无断流就回落
+  NSRecursiveLock *_engLock; // 只锁"引擎生命周期"，推理期间不堵 Zego 采集回调
   BOOL _zRouteObserverOn;
   int _zCallbacks;       // 回调次数，用于首帧/异常日志
   int _zLastSampleRate;  // 上次回调的采样率，变了就报一次
@@ -215,6 +218,7 @@ static int rb_perm_int(void) {
   instance->_voice = @"";
   instance->_nsOn = 1;      // 默认开降噪
   instance->_nsLevel = 1;
+  instance->_engLock = [[NSRecursiveLock alloc] init];
   instance->_rvcQueue = dispatch_queue_create("rb_voice.rvc", DISPATCH_QUEUE_SERIAL);
   instance->_engineQueue = dispatch_queue_create("rb_voice.engine", DISPATCH_QUEUE_SERIAL);
   instance->_pcmQueue = dispatch_queue_create("rb_voice.pcm", DISPATCH_QUEUE_SERIAL);
@@ -536,6 +540,8 @@ static int rb_perm_int(void) {
     // 先摘掉指针再销毁，音频线程/推理线程不会再摸到已释放的上下文
     rb_rvc *oldRvc = _rvc;
     rb_llvc *oldLlvc = _llvc;
+    // 置空 + 销毁必须在引擎锁里：推理线程此刻可能正拿着这俩指针跑一块
+    [_engLock lock];
     _rvc = NULL;
     _llvc = NULL;
     _rvcReady = NO;
@@ -543,6 +549,7 @@ static int rb_perm_int(void) {
     _llvcPrimed = NO;
     if (oldRvc) rb_rvc_destroy(oldRvc);
     if (oldLlvc) rb_llvc_destroy(oldLlvc);
+    [_engLock unlock];
     _voice = [v copy];
     if (_voice.length == 0) return;
     _rvcDropped = 0;
@@ -594,9 +601,11 @@ static int rb_perm_int(void) {
         rb_flog(@"内存闸门触发：%@ 装载后 footprint=%.0fMB > %.0fMB，卸载回退 WSOLA",
                 v, mb, (double)RB_MEM_GUARD_MB);
         rb_rvc *big = _rvc;
+        [_engLock lock];
         _rvc = NULL;
         _rvcReady = NO;
         if (big) rb_rvc_destroy(big);
+        [_engLock unlock];
         return;
       }
     }
@@ -963,6 +972,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 ///   蓝牙 HFP  → 90ms（蓝牙链路抖动大，60ms 会掉字）
 - (void)applyInlineDelayForRate:(int)sr bluetooth:(BOOL)bt {
   int delay = bt ? 4320 : 2880; // 90ms / 60ms @48k
+  _zDelayBase = delay;
   if (_zDelay != delay) {
     rb_flog(@"inline：延迟线 %d → %d 样本（%.0fms → %.0fms，蓝牙=%d）",
             _zDelay, delay, _zDelay / 48.0, delay / 48.0, bt ? 1 : 0);
@@ -1018,6 +1028,8 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // 60ms 目标延迟：Llvc 每次产出 26ms，消费粒度 10ms，60ms 足够抹平抖动，
   // 又不至于像原来 100ms 那样让通话明显"对不上嘴"。
   _zDelay = 2880;
+  _zDelayBase = 2880;
+  _zLastUnderrunAt = 0;
   if (!_in16 || !_out16 || !_nsBuf || !_zIn || !_zOut || !_zRing || !_zIn48 || !_zOut48) {
     rb_flog(@"inline：缓冲分配失败");
     _running = NO;
@@ -1159,13 +1171,25 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // 自适应延迟：一旦发生断流（推理偶发慢于 26ms），把延迟线临时加长 20ms，
   // 最多加到 120ms。宁可略慢，也不要一块一块地断——断流是"电流声"的另一个来源。
   {
+    double now = CFAbsoluteTimeGetCurrent();
     if (_zUnderrunEvents != _zUnderrunSeen) {
       _zUnderrunSeen = _zUnderrunEvents;
+      _zLastUnderrunAt = now;
       if (_zDelay < 5760) {
         _zDelay += 960;
         rb_flog(@"inline：检测到断流(第%d次)，延迟线放宽到 %.0fms", _zUnderrunEvents,
                 _zDelay / 48.0);
       }
+    } else if (_zLoggedFirstOut && _zDelay > _zDelayBase &&
+               now - _zLastUnderrunAt > 5.0) {
+      // 连续 5 秒没断流：说明抖动已经过去了，把多垫的延迟一档一档收回来，
+      // 否则一次开机预热导致的加长会整通跟着走，用户感知就是"一直在拖"。
+      _zDelay -= 960;
+      if (_zDelay < (_zDelayBase > 0 ? _zDelayBase : 2880)) {
+        _zDelay = (_zDelayBase > 0 ? _zDelayBase : 2880);
+      }
+      _zLastUnderrunAt = now;
+      rb_flog(@"inline：5 秒无断流，延迟线收回到 %.0fms", _zDelay / 48.0);
     }
   }
 
@@ -1310,7 +1334,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       }
     } else {
       _zUnderrun += n;
-      _zUnderrunEvents++;
+      // 关键：起通话的头 80~100ms 里 _zRing 还没攒够 _zDelay，必然会"断"几次，
+      // 那是设计内的预热，不是掉音。原来把它也算事件，结果每一通电话刚开始
+      // 延迟线就被顶到 120ms，整通都多拖 60ms。出过声之后才计。
+      if (_zLoggedFirstOut) _zUnderrunEvents++;
       _zWasUnderrun = YES;
     }
   }
@@ -1815,38 +1842,46 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     float out[RB_WORK_CHUNK * 2];
     int outN = 0;
     CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
-    // 与 switchVoice/stopEngine 的销毁互斥，避免音频线程用到已释放的 _rvc
-    @synchronized(self) {
-      @try {
-        if (flushNow) {
-          if (_llvcReady && _llvc) {
-            rb_llvc_flush(_llvc);
-          } else if (_rvcReady && _rvc) {
-            rb_rvc_flush(_rvc);
-          }
-          _rvcFlush++;
-          outN = 0;
-        } else if (_llvcReady && _llvc) {
-          if (!_llvcPrimed) {
-            // 先只喂不取，把环形缓冲攒到 RB_LLVC_PRIME 再开始出声
-            if (n > 0) rb_llvc_process(_llvc, in, n, NULL, 0);
-            int buf = rb_llvc_pending(_llvc);
-            if (buf >= RB_LLVC_PRIME) {
-              _llvcPrimed = YES;
-              rb_flog(@"LLVC 预灌完成 缓冲=%d（%.0fms）", buf, buf / 48.0);
-            }
-            outN = 0;
-          } else {
-            outN = rb_llvc_process(_llvc, n > 0 ? in : NULL, n, out, RB_WORK_CHUNK * 2);
-          }
-        } else if (_rvcReady && _rvc) {
-          outN = rb_rvc_process(_rvc, n > 0 ? in : NULL, n, out, RB_WORK_CHUNK * 2);
+    // v25：这里原来是用 @synchronized(self) 圈住整段推理（LLVC 一块 26ms，峰值 200ms+），
+    // 而 Zego 的采集回调（pushInlineOutput/popInlineOutput）也要抢同一把锁 ——
+    // 等于每 26ms 就把音频线程堵死一次，SDK 侧只能加大缓冲，这就是"越用越延迟"。
+    // 改成专门的 _engLock：只和"引擎销毁/换音色"互斥，推理期间采集回调照常跑。
+    // 锁序永远是 self → _engLock，不会反着来。
+    rb_llvc *llvc = NULL;
+    rb_rvc *rvc = NULL;
+    [_engLock lock];
+    llvc = _llvc;
+    rvc = _rvc;
+    @try {
+      if (flushNow) {
+        if (llvc) {
+          rb_llvc_flush(llvc);
+        } else if (rvc) {
+          rb_rvc_flush(rvc);
         }
-      } @catch (NSException *e) {
-        NSLog(@"[RbVoice] 处理异常: %@", e.reason);
+        _rvcFlush++;
         outN = 0;
+      } else if (llvc) {
+        if (!_llvcPrimed) {
+          // 先只喂不取，把环形缓冲攒到 RB_LLVC_PRIME 再开始出声
+          if (n > 0) rb_llvc_process(llvc, in, n, NULL, 0);
+          int buf = rb_llvc_pending(llvc);
+          if (buf >= RB_LLVC_PRIME) {
+            _llvcPrimed = YES;
+            rb_flog(@"LLVC 预灌完成 缓冲=%d（%.0fms）", buf, buf / 48.0);
+          }
+          outN = 0;
+        } else {
+          outN = rb_llvc_process(llvc, n > 0 ? in : NULL, n, out, RB_WORK_CHUNK * 2);
+        }
+      } else if (rvc) {
+        outN = rb_rvc_process(rvc, n > 0 ? in : NULL, n, out, RB_WORK_CHUNK * 2);
       }
+    } @catch (NSException *e) {
+      NSLog(@"[RbVoice] 处理异常: %@", e.reason);
+      outN = 0;
     }
+    [_engLock unlock];
     CFTimeInterval dt = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
     _rvcMsTotal += dt;
     _rvcBlocks++;
@@ -1960,22 +1995,25 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     rb_wsola_destroy(_shifter);
     _shifter = NULL;
   }
-  if (_rvc) {
-    @synchronized(self) {
+  // 销毁模型要等当前这一块推理跑完（_engLock），但采集回调不参与这把锁，
+  // 所以这里最坏只等 26ms，不会像原来那样把音频线程连坐。
+  // 锁序统一 self → _engLock（推理线程拿锁时并不持有 self），不会反序。
+  @synchronized(self) {
+    [_engLock lock];
+    if (_rvc) {
       rb_rvc *old = _rvc;
       _rvc = NULL;
       _rvcReady = NO;
       if (old) rb_rvc_destroy(old);
     }
-  }
-  if (_llvc) {
-    @synchronized(self) {
+    if (_llvc) {
       rb_llvc *oldL = _llvc;
       _llvc = NULL;
       _llvcReady = NO;
       _llvcPrimed = NO;
       if (oldL) rb_llvc_destroy(oldL);
     }
+    [_engLock unlock];
   }
   _rvcReady = NO;
   if (_ns) {
@@ -2029,6 +2067,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 }
 
 - (void)dealloc {
+  // 顺序很重要：先摘回调、停引擎，再释放采集回调会碰到的缓冲。
+  // 原来先 free 后 stopEngine，最后那一小段时间里 Zego 音频线程还能读写已释放内存。
+  [self stopEngine];
   if (_in16) free(_in16);
   if (_out16) free(_out16);
   if (_nsBuf) free(_nsBuf);
@@ -2043,7 +2084,6 @@ static id rb_zego_process_config(int sampleRate, int channel) {
                                                   object:nil];
     _zRouteObserverOn = NO;
   }
-  [self stopEngine];
 }
 
 @end
