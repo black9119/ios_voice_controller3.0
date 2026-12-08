@@ -1783,11 +1783,17 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   [self feedSidetone:_out16 count:outFrames];
 
   if (_inline) {
-    // inline：结果直接进延迟线，由 Zego 采集回调取走，不再走 Dart 中转
+    // inline：结果直接进延迟线，由 Zego 采集回调取走，不再走 Dart 中转。
+    // 原来这里固定只取前 1024 个样本，而 Zego 在部分机型/采样率下一次回调
+    // 是 4800 帧（100ms）——等于每帧丢掉 79% 的音频，上行严重吞字，
+    // 延迟线还一路欠载（听着就是忽断忽续 + 电流感）。这里改成按 1024 分块推。
     float tmp[1024];
-    int m = outFrames > 1024 ? 1024 : outFrames;
-    for (int i = 0; i < m; i++) tmp[i] = (float)_out16[i] / 32768.0f;
-    [self pushInlineOutput:tmp count:m];
+    for (int off2 = 0; off2 < outFrames; off2 += 1024) {
+      int m = outFrames - off2;
+      if (m > 1024) m = 1024;
+      for (int i = 0; i < m; i++) tmp[i] = (float)_out16[off2 + i] / 32768.0f;
+      [self pushInlineOutput:tmp count:m];
+    }
     return;
   }
 

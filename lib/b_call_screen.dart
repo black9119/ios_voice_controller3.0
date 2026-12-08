@@ -67,6 +67,14 @@ class _BCallScreenState extends State<BCallScreen> {
       if (_status != 'idle') return; // 通话中不再接新来电
       _number = (data['number'] ?? '').toString();
       _status = 'ringing';
+      // 用户可能正停在拨号盘/联系人这些二级页面（B 端首页才是通话页），
+      // 来电界面会被盖住，只听到铃声却找不到接听按钮。先把上层路由全部收回。
+      if (mounted) {
+        final NavigatorState nav = Navigator.of(context);
+        if (nav.canPop()) {
+          nav.popUntil((Route<dynamic> r) => r.isFirst);
+        }
+      }
       if (mounted) setState(() {});
       RbVoice.instance.logf('来电 ${_number}');
       // 振铃阶段不再预热麦克风引擎。真机 B 端日志：来电时预热，会话还停在铃声的
@@ -226,10 +234,19 @@ class _BCallScreenState extends State<BCallScreen> {
     setState(() {});
     // 通话中才需要考虑“这通能不能当场生效”：如果这通是从「原声」接的，
     // 原生采集压根没起，再改音色也只能等下一通。
-    final String timing = !_zego.isPublishing
-        ? '（接听后生效）'
-        : (_zego.isNativeCaptureOn ? '' : '（本通从原声开始，下一通生效）');
-    _snack(id.isEmpty ? '已切回原声' : '${Globals.voiceLabel(id)}$timing');
+    // 这里必须真的下发一次：原生的 switchVoice 在 inline 运行中是直接拒绝的
+    // （装载持锁 0.3s 会卡死音频线程），以前界面不调用、却照样显示"已生效"，
+    // 用户会以为切成功了而实际没变。
+    String timing;
+    if (!_zego.isPublishing) {
+      timing = '（接听后生效）';
+    } else if (!_zego.isNativeCaptureOn) {
+      timing = '（本通从原声开始，下一通生效）';
+    } else {
+      final bool ok = await _zego.setVoiceModel(id);
+      timing = ok ? '' : '（通话中不切引擎，下一通生效）';
+    }
+    _snack(id.isEmpty ? '已切回原声$timing' : '${Globals.voiceLabel(id)}$timing');
   }
 
   Future<void> _openPresetPicker() async {
