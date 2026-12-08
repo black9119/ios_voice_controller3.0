@@ -1063,6 +1063,13 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 
   _running = YES;
 
+  // 关键：会话看门狗原来只在 startEngine（AVAudioEngine 那条老链路）末尾启动，
+  // 而 inline 模式根本不走 startEngine —— 等于现在 B 端唯一在用的这条链路
+  // 全程没有"category 被改成 SoloAmbient 就抢回来"的保护。真机上接听时
+  // audioplayers 停铃声把会话打回 SoloAmbient，就会出现"拉流 Playing、
+  // 首帧已到、但一声不响"。这里把看门狗一起拉起来（函数内部幂等）。
+  [self startSessionWatch];
+
   if (![self rb_attachZegoInlineHandler]) {
     rb_flog(@"inline：挂不上 Zego 采集回调（拿不到 ZegoExpressEngine / 配置对象）");
     _running = NO;
@@ -1711,12 +1718,17 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 
   if (frames > _cap) {
     int newCap = frames * 2;
+    // 三个 realloc 必须逐个落地再判：连在一起写"先都 realloc 再一起判断"的话，
+    // 第一个成功、第二个失败时旧指针已经被 free，而我们 return 之前没把新指针
+    // 赋回去 —— 之后 _in16 就是野指针，下一次回调写进去直接崩（或 double free）。
     int16_t *a = (int16_t *)realloc(_in16, (size_t)newCap * sizeof(int16_t));
-    int16_t *b = (int16_t *)realloc(_out16, (size_t)newCap * sizeof(int16_t));
-    float *c = (float *)realloc(_nsBuf, (size_t)newCap * sizeof(float));
-    if (!a || !b || !c) return;
+    if (!a) return;
     _in16 = a;
+    int16_t *b = (int16_t *)realloc(_out16, (size_t)newCap * sizeof(int16_t));
+    if (!b) return; // _in16 已升级，_cap 未变，本轮放弃处理但状态是自洽的
     _out16 = b;
+    float *c = (float *)realloc(_nsBuf, (size_t)newCap * sizeof(float));
+    if (!c) return;
     _nsBuf = c;
     _cap = newCap;
   }
@@ -1742,7 +1754,18 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   }
 
   CFTimeInterval t0 = CFAbsoluteTimeGetCurrent();
-  int outFrames = rb_wsola_process(_shifter, _in16, frames, _out16);
+  // 分块喂：rb_wsola 内部输入环只有 IN_CAP=4096，Zego 在某些机型/采样率下
+  // 一次给 4800 帧，多出来的部分会被它静默丢掉（不报错、不返回错误），
+  // 听感就是「上行吞字、一顿一顿」。process 是 1:1 输出，分块拼接是安全的。
+  int outFrames = 0;
+  {
+    const int kFeedMax = 4096;
+    for (int off = 0; off < frames; off += kFeedMax) {
+      int n2 = frames - off;
+      if (n2 > kFeedMax) n2 = kFeedMax;
+      outFrames += rb_wsola_process(_shifter, _in16 + off, n2, _out16 + outFrames);
+    }
+  }
   double costMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
   _wsolaMsTotal += costMs;
   _wsolaBlocks++;

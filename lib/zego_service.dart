@@ -705,7 +705,12 @@ class ZegoService {
   }
 
   Future<void> _stopNativeCapture() async {
-    if (!_customCapture) return;
+    // 这里原来有 if (!_customCapture) return。问题在于"启用过程中途失败"的情形：
+    // 原生侧可能已经 _running=YES 并挂上了采集回调，而 Dart 侧 _customCapture
+    // 已经被置 false —— 于是收尾不会调原生 stop，引擎带着上一通的 _zRing/_zCount
+    // 活到下一通。startInlineEngine 开头 `if (_running && _inline) return YES`
+    // 会直接复用这份脏状态，新一通开头就可能放上一通的残留音频。
+    // 原生 stop 本身是幂等的，无条件调用最稳。
     _customCapture = false;
     final bool inline = _inlineCapture;
     _inlineCapture = false;
