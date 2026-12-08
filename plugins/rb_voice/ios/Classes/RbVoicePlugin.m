@@ -138,7 +138,8 @@ static int rb_perm_int(void) {
   BOOL _vpioWanted;
 
   // ---- 耳返：把处理完(变声后)的 PCM 直接在本机播出来 ----
-  AVAudioPlayerNode *_selfPlayer;   // 自己的变声结果
+  AVAudioPlayerNode *_selfPlayer;   // 自己的变声结果（只有开耳返时才挂）
+  AVAudioPlayer *_probePlayer;      // 自检音：独立播放器，不依赖采集引擎
   AVAudioFormat *_playFmt;
   BOOL _sidetoneOn;
   float _sidetoneVolume;
@@ -342,6 +343,7 @@ static int rb_perm_int(void) {
       if (!st) { dispatch_async(dispatch_get_main_queue(), ^{ result(nil); }); return; }
       if (st->_sidetoneOn) {
         if (st->_engine && st->_running) {
+          @synchronized(st) {
           if (!st->_selfPlayer && st->_playFmt) {
             st->_selfPlayer = [[AVAudioPlayerNode alloc] init];
             @try {
@@ -362,14 +364,17 @@ static int rb_perm_int(void) {
               rb_flog(@"耳返启动失败：%@", e.reason);
             }
           }
+          }
         }
       } else if (st->_selfPlayer) {
+        @synchronized(st) {
         // 关耳返就把 player 从引擎上摘掉，让引擎退回「只采集」，
         // 把设备的输出通道完整还给 Zego。
         @try { [st->_selfPlayer stop]; } @catch (NSException *e) {}
         @try { [st->_engine disconnectNodeOutput:st->_selfPlayer]; } @catch (NSException *e) {}
         @try { [st->_engine detachNode:st->_selfPlayer]; } @catch (NSException *e) {}
         st->_selfPlayer = nil;
+        }
       }
       rb_flog(@"耳返 %@ 音量=%.2f 输出=%d（开着外放容易啸叫，戴耳机最稳）",
               st->_sidetoneOn ? @"开" : @"关", st->_sidetoneVolume,
@@ -600,13 +605,15 @@ static int rb_perm_int(void) {
                 options:AVAudioSessionCategoryOptionDefaultToSpeaker |
                         AVAudioSessionCategoryOptionAllowBluetooth
                   error:&err];
+  // 通话中这条路径必须「幂等且零副作用」：只改 category，别的一概不碰。
+  // setPreferredSampleRate / setPreferredIOBufferDuration / overrideOutputAudioPort
+  // 都会触发 IO 重配或路由切换，通话中调用一样会打断 Zego 的播放单元。
+  if (!activate) {
+    return;
+  }
   [session setPreferredSampleRate:48000.0 error:nil];
   [session setPreferredIOBufferDuration:0.01 error:nil];
-  // 通话中不要再 setActive：它会把 Zego 正在用的输出单元拆掉重建，
-  // 对方的声音就断了。只有接听前那一次需要激活。
-  if (activate) {
-    [session setActive:YES error:&err];
-  }
+  [session setActive:YES error:&err];
   NSError *ovErr = nil;
   [session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:&ovErr];
   if (err) {
@@ -706,27 +713,25 @@ static int rb_perm_int(void) {
   AVAudioSession *session = [AVAudioSession sharedInstance];
   BOOL ok = [session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord];
   if (!ok) {
-    // 只改一次 category，且不 setActive。
-    // 通话中 setActive 会把 Zego 正在用的输出单元整个拆掉重建——v12~v16 的
-    // "对方没声音"基本都是这么产生的（真机日志：抢回后立刻 NSException
-    // _engine->IsRunning()，进程 SIGABRT）。改过一次就只记录，等通话结束随
-    // 引擎一起收，绝不和 Zego 互拆。
-    if (_sessionFixCount == 0) {
-      _sessionFixCount = 1;
-      rb_flog(@"会话被外部改成 %@ mode=%@ 路由=%@ → 改回 PlayAndRecord（不 setActive）",
-              session.category, session.mode, [self routeDescription]);
-      [self applySessionCategory:NO];
-    } else if (_sessionFixCount == 1) {
-      _sessionFixCount = 2;
-      rb_flog(@"会话仍是 %@，不再反复改（避免和 Zego 互拆）", session.category);
+    // 幂等修复：只 setCategory，不 setActive、不碰 IO 参数、不碰引擎。
+    // 这样就算铃声/别的 App 每两秒把会话打下去一次，我们也能一直纠正回来，
+    // 而不会像 v15 的 setActive 抢回那样把 Zego 的输出单元反复拆掉重建。
+    // 日志做 3 秒节流，避免刷屏。
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - _lastRepairAt >= 3.0) {
+      _lastRepairAt = now;
+      _sessionFixCount++;
+      rb_flog(@"会话被外部改成 %@ mode=%@ 路由=%@ → 幂等改回 PlayAndRecord（第%d次，不动 IO）",
+              session.category, session.mode, [self routeDescription], _sessionFixCount);
     }
+    [self applySessionCategory:NO];
   } else if (_sessionFixCount > 0) {
-    rb_flog(@"会话已恢复 PlayAndRecord（本轮改过 %d 次）", _sessionFixCount);
+    rb_flog(@"会话已恢复 PlayAndRecord（本轮纠正 %d 次）", _sessionFixCount);
     _sessionFixCount = 0;
   }
-  // 引擎被停过：只尝试拉起一次，绝不重搭。
-  // 重搭会重置 VPIO 和整个音频链路，通话中那一下等于把对方的声音再掐一遍
-  // （真机 B 端日志：-10868 → 重搭引擎，紧接着右侧声浪整段 0.0）。
+  // 引擎被停过：只尝试拉起，绝不重搭（重搭会重置 VPIO 和整条音频链路，
+  // 通话中那一下等于把对方的声音再掐一遍 —— 真机 B 端 -10868 → 重搭的那一版
+  // 右侧声浪整段 0.0）。
   if (_engine && !_engine.isRunning) {
     NSError *err = nil;
     _engineRestartFails++;
@@ -766,6 +771,9 @@ static int rb_perm_int(void) {
   }
   if (_running) return YES;
 
+  _sessionFixCount = 0;
+  _engineRestartFails = 0;
+  _lastRepairAt = 0;
   rb_flog(@"startEngine 开始（麦克风权限=%d，0=未决 1=拒绝 2=允许）",
           rb_perm_int());
   rb_log_footprint(@"起引擎前");
@@ -863,16 +871,11 @@ static int rb_perm_int(void) {
     _engine = nil;
     return NO;
   }
-  // 只有耳返真的打开时才把 player 挂进 mainMixer。
-  // 一旦挂上，AVAudioEngine 就从「纯采集」变成「全双工」，会和 Zego 的远端播放
-  // 抢同一套音频 IO。真机证据：B 端一直挂着 player，右侧声浪恒 0.0、A 说话完全
-  // 听不见；而 v12 的 A 端没起引擎，右侧声浪 15.9/24.6，听得很清楚。
-  if (_sidetoneOn && !_selfPlayer) {
-    _selfPlayer = [[AVAudioPlayerNode alloc] init];
-    [_engine attachNode:_selfPlayer];
-    [_engine connect:_selfPlayer to:_engine.mainMixerNode format:_playFmt];
-    _selfPlayer.volume = _sidetoneVolume;
-  }
+  // 起引擎时一律只建「纯采集」图，绝不挂 player。
+  // 一旦挂上，AVAudioEngine 就从纯采集变成全双工，会和 Zego 的远端播放抢同一套
+  // 音频 IO（v16 真机：客户端起引擎 → 右侧声浪恒 0.0，双方全哑）。
+  // 耳返只在用户真的打开时由 setSidetone 动态 attach（见下）。
+  // 注意：这里不看 _sidetoneOn —— 它可能是上一通遗留的 YES，照着建就又变全双工了。
 
   __weak RbVoicePlugin *weakSelf = self;
   [input installTapOnBus:0
@@ -900,13 +903,8 @@ static int rb_perm_int(void) {
     }
     return NO;
   }
-  if (_sidetoneOn && _selfPlayer) {
-    @try { [_selfPlayer play]; } @catch (NSException *e) {
-      rb_flog(@"耳返启动异常：%@", e.reason);
-    }
-  }
   rb_flog(@"引擎启动完成 rate=%d 耳返=%@ 输出=%d（0=仅采集，不占输出通道）",
-          _sampleRate, _sidetoneOn ? @"开" : @"关", _selfPlayer ? 1 : 0);
+          _sampleRate, _sidetoneOn ? @"待打开" : @"关", _selfPlayer ? 1 : 0);
   [self startSessionWatch];
   rb_log_footprint(@"起引擎后");
   return YES;
@@ -947,7 +945,11 @@ static int rb_perm_int(void) {
 /// 把一帧变声后的 PCM 排进本地播放器。
 /// 只在用户开了耳返时执行；积压超过 250ms 就丢掉这一帧，宁可少一段也不越拖越久。
 - (void)feedSidetone:(const int16_t *)pcm count:(int)n {
-  if (!_sidetoneOn || !_selfPlayer || !_playFmt || n <= 0) return;
+  if (!_sidetoneOn || !_playFmt || n <= 0) return;
+  // 这个方法跑在采集中断线程 / RVC 队列上，而开耳返会从 _engineQueue
+  // attach/detach 同一个 node —— 必须用同一把锁，否则 iOS 上直接抛异常。
+  @synchronized(self) {
+    if (!_selfPlayer) return;
   if (_sidPending > _sampleRate / 4) return;
   AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_playFmt
                                                         frameCapacity:(AVAudioFrameCount)n];
@@ -961,37 +963,62 @@ static int rb_perm_int(void) {
     RbVoicePlugin *st = weakSelf;
     if (st) st->_sidPending -= n;
   }];
+  }
 }
 
 /// 自检音：接听后放一声 880Hz/250ms。
-/// 听不到这一声，说明本机输出链路（会话/路由/引擎）有问题，跟对方无关；
+/// 听不到这一声，说明本机输出链路（会话/路由/设备）有问题，跟对方无关；
 /// 听得到但对方没声，就把责任明确划到对方的发送端。
+/// v18：改用独立的 AVAudioPlayer + 临时 WAV，不再依赖采集引擎的 player node。
+/// 因为 v17 起引擎默认只建采集图，player node 不存在，旧实现会永远「跳过」。
 - (void)playProbe {
   dispatch_async(_engineQueue, ^{
-    if (!self->_selfPlayer || !self->_playFmt) {
-      rb_flog(@"自检音跳过：播放节点没建好（engine=%@）", self->_engine ? @"在" : @"无");
-      return;
-    }
-    int sr = (int)self->_playFmt.sampleRate;
-    int n = (int)(sr * 0.25);
-    if (n <= 0) return;
-    AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:self->_playFmt
-                                                          frameCapacity:(AVAudioFrameCount)n];
-    if (!buf || !buf.floatChannelData) return;
-    buf.frameLength = (AVAudioFrameCount)n;
-    float *d = buf.floatChannelData[0];
-    int fade = sr / 50; // 20ms 淡入淡出，避免爆音
-    if (fade < 1) fade = 1;
+    const int sr = 48000;
+    const int n = sr / 4;            // 250ms
+    const int fade = sr / 50;        // 20ms
+    NSMutableData *wav = [NSMutableData data];
+    // WAV 头（16bit / 单声道 / 48k）
+    uint32_t chunkSize = 36 + n * 2;
+    uint32_t fmtLen = 16;
+    uint16_t fmt = 1, ch = 1, bps = 16;
+    uint32_t byteRate = sr * ch * bps / 8;
+    uint16_t align = ch * bps / 8;
+    uint32_t dataLen = n * 2;
+    [wav appendBytes:"RIFF" length:4];
+    [wav appendBytes:&chunkSize length:4];
+    [wav appendBytes:"WAVEfmt " length:8];
+    [wav appendBytes:&fmtLen length:4];
+    [wav appendBytes:&fmt length:2];
+    [wav appendBytes:&ch length:2];
+    [wav appendBytes:&sr length:4];
+    [wav appendBytes:&byteRate length:4];
+    [wav appendBytes:&align length:2];
+    [wav appendBytes:&bps length:2];
+    [wav appendBytes:"data" length:4];
+    [wav appendBytes:&dataLen length:4];
     for (int i = 0; i < n; i++) {
       double t = (double)i / (double)sr;
       float env = 1.0f;
       if (i < fade) env = (float)i / (float)fade;
       if (i > n - fade) env = (float)(n - i) / (float)fade;
-      d[i] = 0.22f * env * (float)sin(2.0 * M_PI * 880.0 * t);
+      int16_t v = (int16_t)(0.22f * env * sin(2.0 * M_PI * 880.0 * t) * 32767.0f);
+      [wav appendBytes:&v length:2];
     }
-    if (!self->_selfPlayer.isPlaying) [self->_selfPlayer play];
-    [self->_selfPlayer scheduleBuffer:buf completionHandler:nil];
-    rb_flog(@"自检音已播放 880Hz/250ms（听不到=本机输出链路坏了）");
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"rb_probe.wav"];
+    if (![wav writeToFile:path atomically:YES]) {
+      rb_flog(@"自检音失败：临时 WAV 写不进去");
+      return;
+    }
+    NSError *e = nil;
+    self->_probePlayer = [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:path]
+                                                                error:&e];
+    if (!self->_probePlayer) {
+      rb_flog(@"自检音失败：%@", e.localizedDescription);
+      return;
+    }
+    self->_probePlayer.volume = 1.0;
+    [self->_probePlayer play];
+    rb_flog(@"自检音已播放 880Hz/250ms（独立播放器，听不到=本机输出链路坏了）");
   });
 }
 
@@ -1307,6 +1334,10 @@ static int rb_perm_int(void) {
 - (void)stopEngine {
   rb_flog(@"stopEngine 开始");
   _playFmt = nil;
+  if (_probePlayer) {
+    @try { [_probePlayer stop]; } @catch (NSException *e) {}
+    _probePlayer = nil;
+  }
   if (_sessionWatch) {
     dispatch_source_cancel(_sessionWatch);
     _sessionWatch = nil;

@@ -336,8 +336,14 @@ class ZegoService {
         // 2.0：自定义采集。enableCustomAudioIO 必须在 startPublishingStream 之前
         await _startNativeCapture();
       } else {
+        // 关掉变声开关的分支：必须把采集源显式切回系统麦克风。
+        // 上一通如果是自定义采集，这里不切回来就会一直停在 Custom，
+        // 但已经没人往 Zego 送 PCM 了 —— 结果就是两端都听不到。
+        await ZegoExpressEngine.instance
+            .setAudioSource(ZegoAudioSourceType.Microphone);
         await ZegoExpressEngine.instance.enableAudioCaptureDevice(true);
         await ZegoExpressEngine.instance.muteMicrophone(false);
+        RbVoice.instance.logf('Zego: 采集源=Microphone（系统麦），静音=false');
       }
       RbVoice.instance.logf('Zego: 准备 startPublishingStream $streamId');
       await ZegoExpressEngine.instance.startPublishingStream(streamId);
