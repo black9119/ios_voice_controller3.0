@@ -328,8 +328,22 @@ class ZegoService {
       // v21：改回听筒。双端外放时，各自喇叭放出来的声音被自己的麦克风收回去，
       // A 听到的是「B 的变声 + 变声的回声」，听起来就是"极差"。
       // 听筒 + VoiceChat 自带硬件 AEC，是通话的正确形态；要外放由界面按钮手动切。
-      await ZegoExpressEngine.instance.setAudioRouteToSpeaker(false);
-      RbVoice.instance.logf('Zego: 已设听筒路由（外放会自激回声，需要时界面手动切）');
+      // v22：蓝牙耳机连着的时候不要调这个 —— 一调就把路由从蓝牙抢回听筒，
+      // 用户明明插着耳机却从手机听筒出声。
+      bool bt = false;
+      try {
+        final Map<String, dynamic> info =
+            await RbVoice.instance.audioInfo();
+        final String route = (info['route'] ?? '').toString();
+        bt = route.toLowerCase().contains('bluetooth');
+        RbVoice.instance.logf('Zego: 当前路由=$route 蓝牙=$bt');
+      } catch (_) {}
+      if (bt) {
+        RbVoice.instance.logf('Zego: 蓝牙耳机在，保持系统路由不干预');
+      } else {
+        await ZegoExpressEngine.instance.setAudioRouteToSpeaker(false);
+        RbVoice.instance.logf('Zego: 已设听筒路由（外放会自激回声，需要时界面手动切）');
+      }
       await ZegoExpressEngine.instance
           .setAudioDeviceMode(ZegoAudioDeviceMode.Communication);
       RbVoice.instance.logf('Zego: 已设 Communication 模式');

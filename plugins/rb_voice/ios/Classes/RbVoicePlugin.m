@@ -887,6 +887,34 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   }
 }
 
+/// 当前输出是不是蓝牙（HFP/A2DP 都算）。蓝牙链路的抖动比有线大一个量级，
+/// 而且 HFP 会把采样率压到 16k，延迟线要相应放宽。
+- (BOOL)isBluetoothRoute {
+  AVAudioSessionRouteDescription *rd = [AVAudioSession sharedInstance].currentRoute;
+  NSArray<AVAudioSessionPortDescription *> *ports =
+      [rd.outputs arrayByAddingObjectsFromArray:rd.inputs];
+  for (AVAudioSessionPortDescription *p in ports) {
+    if ([p.portType isEqualToString:AVAudioSessionPortBluetoothA2DP] ||
+        [p.portType isEqualToString:AVAudioSessionPortBluetoothHFP] ||
+        [p.portType isEqualToString:AVAudioSessionPortBluetoothLE]) {
+      return YES;
+    }
+  }
+  return NO;
+}
+
+/// 按回调采样率/路由重设恒定延迟：
+///   有线 48k  → 60ms（够抹平 26ms 推理块的抖动）
+///   蓝牙 HFP  → 90ms（蓝牙链路抖动大，60ms 会掉字）
+- (void)applyInlineDelayForRate:(int)sr bluetooth:(BOOL)bt {
+  int delay = bt ? 4320 : 2880; // 90ms / 60ms @48k
+  if (_zDelay != delay) {
+    rb_flog(@"inline：延迟线 %d → %d 样本（%.0fms → %.0fms，蓝牙=%d）",
+            _zDelay, delay, _zDelay / 48.0, delay / 48.0, bt ? 1 : 0);
+    _zDelay = delay;
+  }
+}
+
 - (BOOL)startInlineEngine {
   if (_running && _inline) {
     if (_shifter) rb_wsola_set_pitch(_shifter, (float)_pitch);
@@ -968,25 +996,42 @@ static id rb_zego_process_config(int sampleRate, int channel) {
                              param:(id)param
                          timestamp:(double)timestamp {
   if (!_inline || !_running || data == NULL || dataLength < 2) return;
-  if (_zLastSampleRate == 0) {
-    // 只问一次：KVC 有开销，不能每帧都做
-    int sr = 48000, ch = 1;
+  // 格式每帧都读：蓝牙耳机接通/断开、有线插拔都会在不重启通话的情况下
+  // 把采样率从 48k 换成 16k（HFP），只读一次就会把 16k 的数据当 48k 解析，
+  // 出来是倍速怪声。KVC 一次几十微秒，100Hz 调用完全吃得下。
+  int sr = _zLastSampleRate;
+  int ch = _zLastChannel;
+  {
+    int nsr = sr, nch = ch;
     @try {
       if (param) {
         id v = [param valueForKey:@"sampleRate"];
-        if (v) sr = [v intValue];
+        if (v) nsr = [v intValue];
         id c = [param valueForKey:@"channel"];
-        if (c) ch = [c intValue];
+        if (c) nch = [c intValue];
       }
     } @catch (NSException *e) {
     }
-    if (ch < 1) ch = 1;
+    if (nch < 1) nch = 1;
+    sr = nsr;
+    ch = nch;
+  }
+  if (sr != _zLastSampleRate || ch != _zLastChannel) {
+    BOOL first = (_zLastSampleRate == 0);
     _zLastSampleRate = sr;
     _zLastChannel = ch;
-    rb_flog(@"inline：Zego 回调 采样率=%d 声道=%d（之后按这个解析）", sr, ch);
+    _zResPhase = 0.0;
+    @synchronized(self) {
+      _zRead = 0;
+      _zCount = 0;
+    }
+    [self applyInlineDelayForRate:sr bluetooth:[self isBluetoothRoute]];
+    if (first) {
+      rb_flog(@"inline：Zego 回调 采样率=%d 声道=%d（之后按这个解析）", sr, ch);
+    } else {
+      rb_flog(@"inline：回调格式变化 采样率=%d 声道=%d（蓝牙/路由切换），已重置延迟线", sr, ch);
+    }
   }
-  int sr = _zLastSampleRate;
-  int ch = _zLastChannel;
   int16_t *pcm = (int16_t *)data;
   int total = (int)(dataLength / sizeof(int16_t));
   int frames = (ch > 1) ? total / ch : total;
