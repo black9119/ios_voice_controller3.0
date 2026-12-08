@@ -576,6 +576,15 @@ class ZegoService {
       }
       return;
     }
+    // 兜底：通话里只有 LLVC 能实时用。RVC 要凑满 2.32 秒才出声，选了 RVC 音色
+    // 或者压根没选，表现出来就是「延迟巨大」或「根本不变声」。这里强制收敛到
+    // LLVC 默认音色，绝不把 2.3 秒延迟的引擎放进一通实时电话里。
+    if (!Globals.isLlvc(Globals.voiceModel)) {
+      final String forced = Globals.llvcVoiceModels.first[0];
+      RbVoice.instance.logf(
+          '音色「${Globals.voiceModel.isEmpty ? "未选" : Globals.voiceModel}」不适合实时通话，本通改用 $forced');
+      await Globals.saveVoiceModel(forced);
+    }
     try {
       RbVoice.instance.onPcm = _onNativePcm;
       // v20：先把采集源钉回系统麦克风，再让变声挂到 Zego 的采集回调上。

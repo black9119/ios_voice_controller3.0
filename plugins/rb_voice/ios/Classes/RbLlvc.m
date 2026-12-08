@@ -377,6 +377,21 @@ int rb_llvc_process(rb_llvc *ctx, const float *in48, int frames, float *out48, i
   return m;
 }
 
+void rb_llvc_reset_ring(rb_llvc *ctx) {
+  if (!ctx) return;
+  ctx->ringW = 0;
+  ctx->ringR = 0;
+  // 重采样器的历史滤波器状态和未凑满的 16k 余量一起清掉：
+  // 新旧采样率下这些数据的"时间轴"不一样，留着就是错位。
+  memset(ctx->dl, 0, sizeof(ctx->dl));
+  memset(ctx->dl2, 0, sizeof(ctx->dl2));
+  memset(ctx->b16, 0, sizeof(ctx->b16));
+  ctx->dlw = 0;
+  ctx->dl2w = 0;
+  ctx->decPhase = 0;
+  ctx->b16N = 0;
+}
+
 void rb_llvc_stats(rb_llvc *ctx, double *avgMs, double *maxMs, int *blocks) {
   if (!ctx) return;
   if (blocks) *blocks = ctx->blocks;

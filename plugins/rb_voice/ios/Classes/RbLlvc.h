@@ -51,6 +51,11 @@ int rb_llvc_partial(rb_llvc *ctx);
 /// 把残留不足一块的样本补零算掉。返回 1 表示产生了输出
 int rb_llvc_flush(rb_llvc *ctx);
 
+/// 换时钟域（48k↔16k、蓝牙 HFP 接通/断开）时调用：
+/// 丢掉按旧采样率重采样出来的环形数据和重采样器历史，避免新格式下
+/// 把旧数据当新数据放出来（听感是 80ms 的倍速/发飘）。
+void rb_llvc_reset_ring(rb_llvc *ctx);
+
 /// 清空所有缓冲与状态，换通话时调用
 void rb_llvc_reset(rb_llvc *ctx);
 

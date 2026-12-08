@@ -726,6 +726,11 @@ static int rb_perm_int(void) {
       _zCount = 0;
       _zPrevTail = 0.0f;
       _zWasUnderrun = YES;
+      if (_llvc) {
+        [_engLock lock];
+        rb_llvc_reset_ring(_llvc);
+        [_engLock unlock];
+      }
     }
     // 蓝牙链路抖动比有线大，延迟线至少要 90ms，否则一路断字
     if (bt && _zDelay < 4320) {
@@ -1103,6 +1108,13 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     @synchronized(self) {
       _zRead = 0;
       _zCount = 0;
+      // 引擎内部还压着按旧采样率重采样出来的 ~80ms 数据，不清掉会在新格式下
+      // 被当成新数据放出去（蓝牙耳机接通那一刻的"倍速/发飘"就是这么来的）。
+      if (_llvc) {
+        [_engLock lock];
+        rb_llvc_reset_ring(_llvc);
+        [_engLock unlock];
+      }
     }
     [self applyInlineDelayForRate:sr bluetooth:[self isBluetoothRoute]];
     if (first) {
@@ -1180,8 +1192,8 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         rb_flog(@"inline：检测到断流(第%d次)，延迟线放宽到 %.0fms", _zUnderrunEvents,
                 _zDelay / 48.0);
       }
-    } else if (_zLoggedFirstOut && _zDelay > _zDelayBase &&
-               now - _zLastUnderrunAt > 5.0) {
+    } else if (_zLoggedFirstOut && _zDelay >= _zDelayBase + 1920 &&
+               now - _zLastUnderrunAt > 15.0) {
       // 连续 5 秒没断流：说明抖动已经过去了，把多垫的延迟一档一档收回来，
       // 否则一次开机预热导致的加长会整通跟着走，用户感知就是"一直在拖"。
       _zDelay -= 960;
@@ -1189,7 +1201,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         _zDelay = (_zDelayBase > 0 ? _zDelayBase : 2880);
       }
       _zLastUnderrunAt = now;
-      rb_flog(@"inline：5 秒无断流，延迟线收回到 %.0fms", _zDelay / 48.0);
+      rb_flog(@"inline：15 秒无断流，延迟线收回到 %.0fms", _zDelay / 48.0);
     }
   }
 
