@@ -133,8 +133,12 @@ class _BCallScreenState extends State<BCallScreen> {
       RbVoice.instance.logf(
           '接听：自检包，前 ${ZegoService.voiceDeferSeconds} 秒不起引擎，到点再切变声');
     }
-    // 放一声 880Hz 自检音：听到=本机输出链路正常，听不到=问题在本机，别再去查对方
-    RbVoice.instance.playProbe();
+    // 放一声 880Hz 自检音：听到=本机输出链路正常，听不到=问题在本机，别再去查对方。
+    // v23：开了变声（inline）就不放了 —— 它会从喇叭出来被麦克风收进去，
+    // 经过变声变成一声怪叫传给对方，A 那边听到的是"啾"。
+    if (!(Globals.useNativeVoice && ZegoService.voiceDeferSeconds == 0)) {
+      RbVoice.instance.playProbe();
+    }
     RbVoice.instance.logFootprint('接听前');
     await _zego.send(<String, dynamic>{'type': 'accept'});
     RbVoice.instance.logf('接听：已发出 accept，开始推流');

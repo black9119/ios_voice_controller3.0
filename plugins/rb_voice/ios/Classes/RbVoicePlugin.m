@@ -197,6 +197,7 @@ static int rb_perm_int(void) {
   float _zPrevTail;      // 上一次输出的最后一个样本，用于 underrun 淡出/淡入
   BOOL _zWasUnderrun;    // 上一块是不是断流（用来做淡入）
   int _zUnderrunEvents;  // 断流次数（不是样本数），用来自适应加延迟
+  int _zUnderrunSeen;    // 上一次已处理到的断流次数（原来是 static，会跨通话串味）
   BOOL _zRouteObserverOn;
   int _zCallbacks;       // 回调次数，用于首帧/异常日志
   int _zLastSampleRate;  // 上次回调的采样率，变了就报一次
@@ -698,8 +699,13 @@ static int rb_perm_int(void) {
                [route containsString:@"LineOut"];
   rb_flog(@"路由变化 reason=%ld 新路由=[%@] 会话率=%.0f 蓝牙=%d 有线耳机=%d 引擎=%d",
           (long)reason, route, ses.sampleRate, (int)bt, (int)wired, (int)_running);
+  // 只对"真的换了设备/换了 category"做清空。RouteConfigurationChange 这类
+  // 高频通知如果也清，通话会出现周期性掉音。
+  BOOL realChange = (reason == AVAudioSessionRouteChangeReasonNewDeviceAvailable ||
+                     reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable ||
+                     reason == AVAudioSessionRouteChangeReasonCategoryChange);
   @synchronized(self) {
-    if (_zRing) {
+    if (_zRing && realChange) {
       _zRead = 0;
       _zCount = 0;
       _zPrevTail = 0.0f;
@@ -794,9 +800,8 @@ static int rb_perm_int(void) {
     rb_ns_destroy(_ns);
     _ns = NULL;
   }
-  if (_nsBuf) { free(_nsBuf); _nsBuf = NULL; }
-  if (_in16) { free(_in16); _in16 = NULL; }
-  if (_out16) { free(_out16); _out16 = NULL; }
+  // 这几块缓冲在 inline 模式下会被 Zego 音频线程里的回调直接读写，
+  // 在这里 free 会和回调撞车（挂断瞬间偶发闪退的另一个来源），只复位容量。
   _cap = 0;
   _running = NO;
 }
@@ -977,22 +982,24 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zLastChannel = 0;
   _zUnderrun = 0;
 
+  // 这些缓冲现在跨通话复用（stopEngine 不释放），所以只在第一次分配
   _cap = 4096;
-  _in16 = (int16_t *)calloc((size_t)_cap, sizeof(int16_t));
-  _out16 = (int16_t *)calloc((size_t)_cap, sizeof(int16_t));
-  _nsBuf = (float *)calloc((size_t)_cap, sizeof(float));
-  _zIn = (float *)calloc(4096, sizeof(float));
-  _zOut = (int16_t *)calloc(4096, sizeof(int16_t));
-  _zIn48 = (float *)calloc(16384, sizeof(float));
-  _zOut48 = (int16_t *)calloc(16384, sizeof(int16_t));
+  if (!_in16) _in16 = (int16_t *)calloc((size_t)_cap, sizeof(int16_t));
+  if (!_out16) _out16 = (int16_t *)calloc((size_t)_cap, sizeof(int16_t));
+  if (!_nsBuf) _nsBuf = (float *)calloc((size_t)_cap, sizeof(float));
+  if (!_zIn) _zIn = (float *)calloc(4096, sizeof(float));
+  if (!_zOut) _zOut = (int16_t *)calloc(4096, sizeof(int16_t));
+  if (!_zIn48) _zIn48 = (float *)calloc(16384, sizeof(float));
+  if (!_zOut48) _zOut48 = (int16_t *)calloc(16384, sizeof(int16_t));
   _zResPhase = 0.0;
   _zOutGain = 1.0;
   _zOutGainSm = 1.0;
   _zPrevTail = 0.0f;
   _zWasUnderrun = NO;
   _zUnderrunEvents = 0;
+  _zUnderrunSeen = 0;
   _zCap = 48000; // 1 秒
-  _zRing = (float *)calloc((size_t)_zCap, sizeof(float));
+  if (!_zRing) _zRing = (float *)calloc((size_t)_zCap, sizeof(float));
   _zRead = 0;
   _zCount = 0;
   // 60ms 目标延迟：Llvc 每次产出 26ms，消费粒度 10ms，60ms 足够抹平抖动，
@@ -1083,6 +1090,7 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   int total = (int)(dataLength / sizeof(int16_t));
   int frames = (ch > 1) ? total / ch : total;
   if (frames <= 0) return;
+  if (frames > 16384) return; // 一帧超过 340ms 不合理，直接放过，别越界
 
   if (_zCallbacks == 0) {
     rb_flog(@"inline：首帧 %d 帧（%.0fms）", frames, sr > 0 ? frames * 1000.0 / sr : 0.0);
@@ -1115,7 +1123,11 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     for (int k = 0; k < n48; k++) {
       double pos = _zResPhase + k * step;
       int i0 = (int)pos;
+      if (i0 >= frames) i0 = frames - 1; // pos 可能正好落在 frames 上，夹回来
+      if (i0 < 0) i0 = 0;
       double fr = pos - i0;
+      if (fr < 0) fr = 0;
+      if (fr > 1) fr = 1;
       int i1 = i0 + 1 < frames ? i0 + 1 : frames - 1;
       float a = (float)pcm[i0 * ch] / 32768.0f;
       float b = (float)pcm[i1 * ch] / 32768.0f;
@@ -1130,9 +1142,8 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   // 自适应延迟：一旦发生断流（推理偶发慢于 26ms），把延迟线临时加长 20ms，
   // 最多加到 120ms。宁可略慢，也不要一块一块地断——断流是"电流声"的另一个来源。
   {
-    static int sLastUnderrunEvents = 0;
-    if (_zUnderrunEvents != sLastUnderrunEvents) {
-      sLastUnderrunEvents = _zUnderrunEvents;
+    if (_zUnderrunEvents != _zUnderrunSeen) {
+      _zUnderrunSeen = _zUnderrunEvents;
       if (_zDelay < 5760) {
         _zDelay += 960;
         rb_flog(@"inline：检测到断流(第%d次)，延迟线放宽到 %.0fms", _zUnderrunEvents,
@@ -1154,10 +1165,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 
   // 回程：48k → 回调采样率
   if (sr == 48000) {
-    for (int i = 0; i < frames; i++) _zOut[i] = _zOut48[i];
-    int outN = frames;
-    for (int i = 0; i < outN; i++) {
-      int16_t v = _zOut[i];
+    // 直接从 _zOut48 写回：原来先拷进 _zOut(4096)，Zego 一旦给>4096 帧就是堆越界写
+    for (int i = 0; i < frames; i++) {
+      int16_t v = _zOut48[i];
       if (ch == 1) {
         pcm[i] = v;
       } else {
@@ -1228,6 +1238,8 @@ static id rb_zego_process_config(int sampleRate, int channel) {
       _zRead = (_zRead + drop) % _zCap;
       _zCount -= drop;
       _zUnderrun += drop;
+      // 丢掉最旧数据 = 接缝处一定爆音，让下次取数做一次淡入
+      _zWasUnderrun = YES;
     }
     int w = (_zRead + _zCount) % _zCap;
     // 逐样本一阶平滑（时间常数约 25ms）。原来是"每个块直接换一个增益"，
@@ -1400,9 +1412,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   }
 
   _cap = 4096;
-  _in16 = (int16_t *)calloc((size_t)_cap, sizeof(int16_t));
-  _out16 = (int16_t *)calloc((size_t)_cap, sizeof(int16_t));
-  _nsBuf = (float *)calloc((size_t)_cap, sizeof(float));
+  if (!_in16) _in16 = (int16_t *)calloc((size_t)_cap, sizeof(int16_t));
+  if (!_out16) _out16 = (int16_t *)calloc((size_t)_cap, sizeof(int16_t));
+  if (!_nsBuf) _nsBuf = (float *)calloc((size_t)_cap, sizeof(float));
 
   // 耳返通道：把变声后的 PCM 从本机扬声器/听筒放出来。
   // 单独挂一个 player node 进 mainMixer，和采集共用同一个 engine，
@@ -1970,24 +1982,15 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     free(_zOut);
     _zOut = NULL;
   }
-  if (_zIn48) {
-    free(_zIn48);
-    _zIn48 = NULL;
-  }
-  if (_zOut48) {
-    free(_zOut48);
-    _zOut48 = NULL;
-  }
+  // v23：inline 的回调跑在 Zego 的音频线程上，stopEngine 返回的那一刻它可能还在半路。
+  // 这里不再 free 这几块缓冲（合计不到 300KB），只复位游标，真正的释放在 dealloc。
+  // 原来这里 free 掉 _zRing/_zIn48/_zOut48，理论上存在「挂断瞬间偶发闪退」的窗口。
   _zResPhase = 0.0;
+  _zPrevTail = 0.0f;
+  _zWasUnderrun = YES;
   @synchronized(self) {
-    if (_zRing) {
-      free(_zRing);
-      _zRing = NULL;
-    }
-    _zCap = 0;
     _zRead = 0;
     _zCount = 0;
-    _zDelay = 0;
     _zUnderrun = 0;
     _zCallbacks = 0;
     _zLoggedFirstOut = NO;
@@ -2006,6 +2009,14 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 }
 
 - (void)dealloc {
+  if (_in16) free(_in16);
+  if (_out16) free(_out16);
+  if (_nsBuf) free(_nsBuf);
+  if (_zIn) free(_zIn);
+  if (_zOut) free(_zOut);
+  if (_zIn48) free(_zIn48);
+  if (_zOut48) free(_zOut48);
+  if (_zRing) free(_zRing);
   if (_zRouteObserverOn) {
     [[NSNotificationCenter defaultCenter] removeObserver:self
                                                     name:AVAudioSessionRouteChangeNotification

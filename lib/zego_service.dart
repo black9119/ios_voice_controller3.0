@@ -358,6 +358,22 @@ class ZegoService {
         RbVoice.instance.logf(
             '回声消除=${headset ? "Soft(耳机)" : "Aggressive(手机/免提)"} 路由=$r');
       } catch (_) {}
+      // 路由可能晚一两秒才定下来（蓝牙还在握手），补一次复核
+      Future<void>.delayed(const Duration(milliseconds: 2000), () async {
+        try {
+          final Map<String, dynamic> info2 =
+              await RbVoice.instance.audioInfo();
+          final String r2 = (info2['route'] ?? '').toString().toLowerCase();
+          final bool hs = r2.contains('bluetooth') ||
+              r2.contains('headset') ||
+              r2.contains('headphone') ||
+              r2.contains('lineout');
+          await ZegoExpressEngine.instance
+              .setAECMode(hs ? ZegoAECMode.Soft : ZegoAECMode.Aggressive);
+          RbVoice.instance.logf(
+              '回声消除复核=${hs ? "Soft(耳机)" : "Aggressive(手机/免提)"} 路由=$r2');
+        } catch (_) {}
+      });
       await ZegoExpressEngine.instance
           .setAudioDeviceMode(ZegoAudioDeviceMode.Communication);
       RbVoice.instance.logf('Zego: 已设 Communication 模式');
