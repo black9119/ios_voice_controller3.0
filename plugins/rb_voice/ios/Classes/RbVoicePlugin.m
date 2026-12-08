@@ -194,6 +194,12 @@ static int rb_perm_int(void) {
   double _zResPhase;     // 非整数倍换算的相位
   double _zOutGain;      // 变声输出电平归一目标增益（块级）
   double _zOutGainSm;    // 逐样本平滑后的实际增益（防止增益台阶变成"电流声"）
+  // v32：输入能量门控。真机日志（B 端 iPhone XR / v21）证明：采集电平 -58 dBFS
+  // （几乎静音）时 LLVC 输出仍有 -43 dBFS，再叠上 3.5 倍归一增益，推给 Zego 的
+  // 能量被记成"上行声浪 43.7" —— 对方听到的就是变声器自己在喘气/沙沙电流。
+  double _zInRmsSm;      // 输入原始 RMS（乘输入增益之前）的平滑值
+  double _zGateSm;       // 逐样本平滑后的门值 0~1
+  double _zLastGateLog;  // 上次打门控日志的时刻（秒）
   float _zPrevTail;      // 上一次输出的最后一个样本，用于 underrun 淡出/淡入
   BOOL _zWasUnderrun;    // 上一块是不是断流（用来做淡入）
   int _zUnderrunEvents;  // 断流次数（不是样本数），用来自适应加延迟
@@ -1016,6 +1022,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zResPhase = 0.0;
   _zOutGain = 1.0;
   _zOutGainSm = 1.0;
+  _zInRmsSm = 0.0;
+  _zGateSm = 1.0;
+  _zLastGateLog = 0.0;
   _zPrevTail = 0.0f;
   _zWasUnderrun = NO;
   _zUnderrunEvents = 0;
@@ -1282,8 +1291,8 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   double rms = 0.0;
   for (int i = 0; i < n; i++) rms += (double)src[i] * (double)src[i];
   rms = sqrt(rms / (double)n);
-  // 只在真的有人声时调增益：静音块（低于 -50dBFS）保持原增益，
-  // 否则会把 LLVC 的残余底噪一路放大，听起来就是持续的"沙沙电流声"。
+  // 只在真的有人声时往上调增益：静音块（低于 -50dBFS）不调，改为逐块往 1.0 回收，
+// 否则会把 LLVC 的残余底噪一路放大，听起来就是持续的"沙沙电流声"（v32 修正）。
   if (rms > 0.003) {
     double want = 0.125 / rms; // 目标 RMS 0.125 ≈ -18 dBFS
     if (want > 3.5) want = 3.5;
@@ -1297,7 +1306,27 @@ static id rb_zego_process_config(int sampleRate, int channel) {
               20.0 * log10(rms > 1e-7 ? rms : 1e-7), _zOutGain,
               20.0 * log10(_zOutGain));
     }
+  } else {
+    // v32：静音块不能"保持原增益"。上一句攒到 3.5 倍（+11dB）就永远挂着，
+    // 模型的残余底噪被这 11dB 一直放大 —— 真机日志里采集 -58 dBFS、上行声浪
+    // 却有 43.7，就是这么来的。这里每块回收 10%，向 1.0 靠。
+    _zOutGain = _zOutGain * 0.9 + 1.0 * 0.1;
   }
+
+  // v32：输入能量门。人没说话时直接把 LLVC 的输出压到 0：
+  // LLVC 是 any-to-one 生成模型，静音喂进去也会"编"出一段似人声的东西，
+  // 对方听到的就是变声器自己在喘气。开得快（3.5ms）不削句首，收得稍慢（14ms）。
+  double gateTarget;
+  const double kSil = 0.0022; // ≈ -53 dBFS：确定没人在说话
+  const double kOpen = 0.0075; // ≈ -42 dBFS：轻声说话也算
+  if (_zInRmsSm <= kSil) {
+    gateTarget = 0.0;
+  } else if (_zInRmsSm >= kOpen) {
+    gateTarget = 1.0;
+  } else {
+    gateTarget = (_zInRmsSm - kSil) / (kOpen - kSil);
+  }
+  if (_zGateSm < 0.0 || _zGateSm > 1.0) _zGateSm = gateTarget;
 
   @synchronized(self) {
     if (_zCount + n > _zCap) {
@@ -1314,10 +1343,21 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     // 块长 100ms、增益能跳 5 倍，听感就是"滋啦滋啦"的电流声/抽气声。
     for (int i = 0; i < n; i++) {
       _zOutGainSm += (_zOutGain - _zOutGainSm) * 0.0008;
-      double g = _zOutGainSm;
+      // 门比增益快得多：开门 0.006（≈3.5ms），关门 0.0015（≈14ms）
+      double coef = (gateTarget > _zGateSm) ? 0.006 : 0.0015;
+      _zGateSm += (gateTarget - _zGateSm) * coef;
+      double g = _zOutGainSm * _zGateSm;
       double v = (double)src[i] * g;
-      if (v > 0.98) v = 0.98;
-      if (v < -0.98) v = -0.98;
+      // v32：这里是硬限幅（|v|>0.98 直接拍平），真机日志里出现过"上行声浪 88.3"
+      // —— 归一增益把峰顶推到接近满刻度，硬拍平的方波边沿听在 A 端就是持续的
+      // 破音/电流。改成 0.7 起拐、0.98 封顶的三次软膝限幅，代价是每次乘法。
+      double a = (v < 0) ? -v : v;
+      if (a > 0.7) {
+        double t = (a - 0.7) / 0.30;
+        if (t > 1.0) t = 1.0;
+        double comp = 0.7 + 0.28 * (1.5 * t - 0.5 * t * t * t);
+        v = (v < 0) ? -comp : comp;
+      }
       _zRing[w] = (float)v;
       if (++w == _zCap) w = 0;
     }
@@ -1547,6 +1587,14 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   double sq = 0.0;
   for (int i = 0; i < n; i++) sq += (double)in[i] * (double)in[i];
   double rms = (n > 0) ? sqrt(sq / (double)n) : 0.0;
+  // v32：门控用的"人到底有没有在说话"，必须取乘输入增益之前的原始电平。
+  // 取完输入增益后的值会被 _agcGain 抬到 -20dBFS，门就永远是开的。
+  // 上升快（0.5）、下落慢（0.2）：句首不被削，句尾跟着收。
+  if (rms > _zInRmsSm) {
+    _zInRmsSm += (rms - _zInRmsSm) * 0.5;
+  } else {
+    _zInRmsSm += (rms - _zInRmsSm) * 0.2;
+  }
   // 只在"确实有人在说话"时调整：低于 -46dBFS 当静音处理，免得把底噪抬成噪音
   if (rms > 0.005) {
     double target = 0.10; // -20 dBFS
@@ -1965,8 +2013,9 @@ static id rb_zego_process_config(int sampleRate, int channel) {
         double outDb = 20.0 * log10(outRms > 1e-7 ? outRms : 1e-7);
         _outSumSq = 0.0;
         _outN = 0;
-        rb_flog(@"LLVC 路径 块数=%d 平均%.1fms 峰值%.1fms /26ms块 RTF=%.2f 缓冲=%.0fms 输出=%.1f dBFS",
-                blocks, avgMs, maxMs, avgMs / 26.0, rb_llvc_pending(_llvc) / 48.0, outDb);
+        rb_flog(@"LLVC 路径 块数=%d 平均%.1fms 峰值%.1fms /26ms块 RTF=%.2f 缓冲=%.0fms 输出=%.1f dBFS 输入=%.1f dBFS 门=%.2f 输出增益=%.2f",
+                blocks, avgMs, maxMs, avgMs / 26.0, rb_llvc_pending(_llvc) / 48.0, outDb,
+                20.0 * log10(_zInRmsSm > 1e-7 ? _zInRmsSm : 1e-7), _zGateSm, _zOutGainSm);
         rb_log_footprint(@"LLVC推理中");
       }
     }

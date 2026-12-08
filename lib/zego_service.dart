@@ -517,6 +517,13 @@ class ZegoService {
     _lastSilentWarn = 0;
     _lastLevelLog = 0;
     _lastCapLog = 0;
+    // v32：挂断后必须关掉声浪监测。真机日志里 09:47:52 已 NoPublish，
+    // 声浪回调还每 2 秒往 voice.log 写一条「上行声浪 0.0」，一直写到 10:02，
+    // 10 分钟纯垃圾日志把 627KB 的现场证据淹掉，排查时全是噪声。
+    try {
+      await ZegoExpressEngine.instance.stopSoundLevelMonitor();
+    } catch (_) {}
+    diagStage = '空闲';
     try {
       await _stopNativeCapture();
       await ZegoExpressEngine.instance.stopPublishingStream();
@@ -649,8 +656,12 @@ class ZegoService {
       await ZegoExpressEngine.instance.muteMicrophone(false);
       RbVoice.instance.logf('inline：采集源=Microphone（Zego 自己采，变声在 SDK 回调里做）');
       // 顺序很关键：先让模型/链路就绪，再接 SDK 的采集回调。
+      // v32：inline 模式下音高一律传 0。LLVC 是端到端模型，音高参数根本不起作用，
+      // 但真机日志里它一直是预设算出来的 9.9 半音（"prewarm 音调=9.9 半音"），
+      // 一旦 LLVC 没装载成功、链路回落到 WSOLA 兜底，就会在原本的音高上再叠
+      // +9.9 半音 —— 变成又尖又怪的卡通音，比原声还难听。兜底就该是干净的直通。
       _nativeSampleRate = await RbVoice.instance.enable(
-        pitch: osSupportsVoice ? Globals.nativeVoicePitch : 0.0,
+        pitch: 0.0,
         voice: osSupportsVoice ? Globals.voiceModel : '',
         inline: true,
       );
