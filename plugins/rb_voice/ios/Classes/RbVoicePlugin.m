@@ -296,6 +296,13 @@ static int rb_perm_int(void) {
       voice = ((NSDictionary *)call.arguments)[@"voice"];
     }
     if (![voice isKindOfClass:[NSString class]]) voice = @"";
+    // 通话中（inline 已经挂着）不允许切音色：switchVoice 要在 @synchronized(self) 里
+    // 装载 300ms 的 ONNX 会话，而 Zego 的采集回调也抢这把锁 —— 那 300ms 采集会整个卡住。
+    if (_inline && _running) {
+      rb_flog(@"通话中不允许切音色（会卡住音频线程），挂断后再切：%@", voice);
+      dispatch_async(dispatch_get_main_queue(), ^{ result(@(0)); });
+      return;
+    }
     // 切音色要编译/装载模型，放后台队列，别卡主线程
     dispatch_async(_rvcQueue, ^{
       [self switchVoice:voice];
@@ -998,6 +1005,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
   _zWasUnderrun = NO;
   _zUnderrunEvents = 0;
   _zUnderrunSeen = 0;
+  _agcGain = 1.0;
+  _inSumSq = 0.0;
+  _inN = 0;
+  _outSumSq = 0.0;
+  _outN = 0;
+  _llvcLoggedBlocks = 0;
   _zCap = 48000; // 1 秒
   if (!_zRing) _zRing = (float *)calloc((size_t)_zCap, sizeof(float));
   _zRead = 0;
@@ -1096,6 +1109,10 @@ static id rb_zego_process_config(int sampleRate, int channel) {
     rb_flog(@"inline：首帧 %d 帧（%.0fms）", frames, sr > 0 ? frames * 1000.0 / sr : 0.0);
   }
   _zCallbacks++;
+  if (_zCallbacks % 300 == 0) {
+    rb_flog(@"inline 健康 回调=%d 次 采样率=%d 断流=%d 次 延迟=%.0fms 增益=%.2f",
+            _zCallbacks, sr, _zUnderrunEvents, _zDelay / 48.0, _zOutGainSm);
+  }
   // ---- 采样率对齐 ----
   // Zego 内部采集不保证 48k（可能按 16k 出回调），而整条变声链路是 48k。
   // 整数倍换算最省事也最准：16k 每个样本重复 3 次 → 48k，回程每 3 个取 1 个，
@@ -1907,9 +1924,12 @@ static id rb_zego_process_config(int sampleRate, int channel) {
 - (void)stopEngine {
   rb_flog(@"stopEngine 开始");
   if (_inline) {
+    // 顺序很重要：先把闸门关掉（回调进来会立刻 return），再去撤销 SDK 回调，
+    // 最后才销毁模型。反过来的话，Zego 音频线程可能在销毁 model 的同时还在跑一条。
+    _inline = NO;
+    _running = NO;
     [self rb_detachZegoInlineHandler];
     rb_flog(@"inline：已关闭 Zego 采集处理回调");
-    _inline = NO;
   }
   _playFmt = nil;
   if (_probePlayer) {

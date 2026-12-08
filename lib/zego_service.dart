@@ -472,6 +472,12 @@ class ZegoService {
   Future<void> stopPublish() async {
     if (!_publishing) return;
     _publishing = false;
+    // 复位电平监测的"静音计时"，否则上一通的静音会带到下一通，
+    // 新通话一开始就误报「对方流持续静音 23s」。
+    _silentSince = 0;
+    _lastSilentWarn = 0;
+    _lastLevelLog = 0;
+    _lastCapLog = 0;
     try {
       await _stopNativeCapture();
       await ZegoExpressEngine.instance.stopPublishingStream();
