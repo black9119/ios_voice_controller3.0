@@ -60,8 +60,8 @@ typedef struct rb_llvc {
   float dl[RES_TAPS];
   int dlw;
   int decPhase;
-  // 16k 累积
-  float b16[LL_CHUNK * 4];
+  // sr 域累积（按 chunk*4 动态分配）
+  float *b16;
   int b16N;
   // 16k → 48k
   float dl2[RES_TAPS];
@@ -72,6 +72,13 @@ typedef struct rb_llvc {
   int ringR;
   float gain;
   int ready;
+
+  // 采样率相关参数（16k / 24k 共用同一套代码，差别只有这四个数）
+  int chunk;   // 一块的样本数：416@16k / 624@24k（都是 26ms）
+  int frontN;  // 前视上下文 2L：32@16k / 48@24k
+  int decim;   // 48k→sr 抽取比：3 / 2
+  int interp;  // sr→48k 插值比：3 / 2
+  float h[RES_TAPS]; // 该采样率下的抗混叠低通系数
   // 性能统计（给插件定期打日志用，判断 A12 到底跑不跑得赢实时）
   double costSum;
   double maxCost;
@@ -80,12 +87,10 @@ typedef struct rb_llvc {
 
 // ---------------- 重采样滤波器 ----------------
 
-static float g_resH[RES_TAPS];
-static int g_resHInit = 0;
-
-static void res_init(void) {
-  if (g_resHInit) return;
-  g_resHInit = 1;
+/// 按目标采样率现算 48k 域的抗混叠低通。
+/// fc 是归一化截止（相对 48k）：16k 目标 → 0.16（7.68k），24k 目标 → 0.24（11.52k）。
+/// 抽头数固定 96，24k 时相对过渡带更窄，实测 11k 以下平直、13k 以上 < -70dB。
+static void res_build(float *h, double fc) {
   const int M = (RES_TAPS - 1) / 2;
   const double twopi = 6.283185307179586;
   double sum = 0.0;
@@ -93,27 +98,27 @@ static void res_init(void) {
     double x = (double)(k - M);
     double s;
     if (fabs(x) < 1e-9) {
-      s = 2.0 * RES_FC;
+      s = 2.0 * fc;
     } else {
-      s = sin(twopi * RES_FC * x) / (M_PI * x);
+      s = sin(twopi * fc * x) / (M_PI * x);
     }
     // Blackman 窗，压住阻带泄漏
     double w = 0.42 - 0.5 * cos(twopi * (double)k / (double)(RES_TAPS - 1)) +
                0.08 * cos(2.0 * twopi * (double)k / (double)(RES_TAPS - 1));
-    g_resH[k] = (float)(s * w);
-    sum += g_resH[k];
+    h[k] = (float)(s * w);
+    sum += h[k];
   }
   if (sum != 0.0) {
-    for (int k = 0; k < RES_TAPS; k++) g_resH[k] = (float)(g_resH[k] / sum);
+    for (int k = 0; k < RES_TAPS; k++) h[k] = (float)(h[k] / sum);
   }
 }
 
 /// 环形延迟线求卷积：dl 里 dlw 是下一个写入位置
-static inline float res_dot(const float *dl, int dlw) {
+static inline float res_dot(const float *h, const float *dl, int dlw) {
   float a = 0.0f;
   int idx = (dlw == 0) ? (RES_TAPS - 1) : (dlw - 1);
   for (int k = 0; k < RES_TAPS; k++) {
-    a += g_resH[k] * dl[idx];
+    a += h[k] * dl[idx];
     idx = (idx == 0) ? (RES_TAPS - 1) : (idx - 1);
   }
   return a;
@@ -132,8 +137,8 @@ static void ring_push(rb_llvc *c, float v) {
 static int ll_run(rb_llvc *c) {
   OrtValue *in[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
   OrtValue *out[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
-  int64_t dChunk[1] = {LL_CHUNK};
-  int64_t dFront[1] = {LL_FRONT};
+  int64_t dChunk[1] = {c->chunk};
+  int64_t dFront[1] = {c->frontN};
   int64_t dEnc[3] = {1, 512, 510};
   int64_t dDec[4] = {1, 2, 13, 256};
   int64_t dOb[3] = {1, 512, 4};
@@ -141,7 +146,7 @@ static int ll_run(rb_llvc *c) {
   OrtStatus *e = NULL;
   int ok = 0;
 
-  e = c->ort->CreateTensorWithDataAsOrtValue(c->mem, c->chunkIn, LL_CHUNK * sizeof(float), dChunk, 1,
+  e = c->ort->CreateTensorWithDataAsOrtValue(c->mem, c->chunkIn, c->chunk * sizeof(float), dChunk, 1,
                                              ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in[0]);
   if (!e) e = c->ort->CreateTensorWithDataAsOrtValue(c->mem, c->enc, LL_ENC_N * sizeof(float), dEnc, 3,
                                                      ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in[1]);
@@ -151,7 +156,7 @@ static int ll_run(rb_llvc *c) {
                                                      ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in[3]);
   if (!e) e = c->ort->CreateTensorWithDataAsOrtValue(c->mem, c->ctx, LL_CTX_N * sizeof(float), dCtx, 3,
                                                      ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in[4]);
-  if (!e) e = c->ort->CreateTensorWithDataAsOrtValue(c->mem, c->front, LL_FRONT * sizeof(float), dFront, 1,
+  if (!e) e = c->ort->CreateTensorWithDataAsOrtValue(c->mem, c->front, c->frontN * sizeof(float), dFront, 1,
                                                      ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in[5]);
   if (e) {
     c->ort->ReleaseStatus(e);
@@ -168,7 +173,7 @@ static int ll_run(rb_llvc *c) {
   {
     float *p = NULL;
     if (c->ort->GetTensorMutableData(out[0], (void **)&p) != NULL) goto done;
-    memcpy(c->chunkOut, p, LL_CHUNK * sizeof(float));
+    memcpy(c->chunkOut, p, c->chunk * sizeof(float));
     if (c->ort->GetTensorMutableData(out[1], (void **)&p) != NULL) goto done;
     memcpy(c->nenc, p, LL_ENC_N * sizeof(float));
     if (c->ort->GetTensorMutableData(out[2], (void **)&p) != NULL) goto done;
@@ -178,14 +183,14 @@ static int ll_run(rb_llvc *c) {
     if (c->ort->GetTensorMutableData(out[4], (void **)&p) != NULL) goto done;
     memcpy(c->nctx, p, LL_CTX_N * sizeof(float));
     if (c->ort->GetTensorMutableData(out[5], (void **)&p) != NULL) goto done;
-    memcpy(c->nfront, p, LL_FRONT * sizeof(float));
+    memcpy(c->nfront, p, c->frontN * sizeof(float));
   }
 
   memcpy(c->enc, c->nenc, LL_ENC_N * sizeof(float));
   memcpy(c->dec, c->ndec, LL_DEC_N * sizeof(float));
   memcpy(c->ob, c->nob, LL_OUTB_N * sizeof(float));
   memcpy(c->ctx, c->nctx, LL_CTX_N * sizeof(float));
-  memcpy(c->front, c->nfront, LL_FRONT * sizeof(float));
+  memcpy(c->front, c->nfront, c->frontN * sizeof(float));
   ok = 1;
 
 done:
@@ -196,13 +201,13 @@ done:
   return ok;
 }
 
-/// 把一块 16k 结果升采样到 48k 并推进环形缓冲
+/// 把一块 sr 域结果升采样到 48k 并推进环形缓冲
 static void emit_chunk(rb_llvc *c) {
-  for (int i = 0; i < LL_CHUNK; i++) {
-    for (int j = 0; j < 3; j++) {
+  for (int i = 0; i < c->chunk; i++) {
+    for (int j = 0; j < c->interp; j++) {
       c->dl2[c->dl2w] = (j == 0) ? c->chunkOut[i] : 0.0f;
       c->dl2w = (c->dl2w + 1) % RES_TAPS;
-      float v = res_dot(c->dl2, c->dl2w) * 3.0f * c->gain;
+      float v = res_dot(c->h, c->dl2, c->dl2w) * (float)c->interp * c->gain;
       // 软限幅：原来直接切在 0.98，响一点的音节就是硬削波，听着"劈、刺"，
       // 也是"像变声器"的元凶之一。这里过 0.80 之后走 tanh 拐点，圆着压下来。
       {
@@ -239,26 +244,39 @@ void rb_llvc_set_gain(rb_llvc *ctx, float gain) {
 
 rb_llvc *rb_llvc_create(const char *modelPath) {
   if (!rb_llvc_platform_supported()) return NULL;
-  res_init();
   rb_llvc *c = (rb_llvc *)calloc(1, sizeof(rb_llvc));
   if (!c) return NULL;
-  // 1.30：模型流式输出比离线参考低 2.5dB（实测 -29.2 vs -26.7 dBFS），
-  // 这个增益正好把电平补回来，输出响度和输入齐平。
-  c->gain = 1.30f;
+
+  // 采样率由文件名决定：..._24k.onnx 走 24k，其余按 16k。
+  // 两块模型的网络结构完全一致（enc 510 帧 / dec 13 帧 / out_buf 4 帧 /
+  // convnet_pre_ctx 24），只有 chunk、front 和重采样比随采样率变。
+  int is24 = 0;
+  if (modelPath && strstr(modelPath, "_24k") != NULL) is24 = 1;
+  c->chunk = is24 ? 624 : 416;
+  c->frontN = is24 ? 48 : 32;
+  c->decim = is24 ? 2 : 3;
+  c->interp = is24 ? 2 : 3;
+  res_build(c->h, 0.96 * 0.5 * (double)(is24 ? 24000 : 16000) / 48000.0);
+
+  // 16k：流式输出比离线参考低 2.5dB，1.30 正好把电平补回来。
+  // 24k：3000 步权重（SSB1050）在闸门里比 16k 现役响 3.3dB，按等响度折算 0.89。
+  //      真机觉得偏小/偏炸，通话界面「微调」里的增益滑杆可现场调（0.6~2.4×），不用重编。
+  c->gain = is24 ? 0.89f : 1.30f;
   c->ring = (float *)calloc(LL_RING, sizeof(float));
-  c->chunkIn = (float *)calloc(LL_CHUNK, sizeof(float));
-  c->chunkOut = (float *)calloc(LL_CHUNK, sizeof(float));
+  c->chunkIn = (float *)calloc((size_t)c->chunk, sizeof(float));
+  c->chunkOut = (float *)calloc((size_t)c->chunk, sizeof(float));
+  c->b16 = (float *)calloc((size_t)c->chunk * 4, sizeof(float));
   c->enc = (float *)calloc(LL_ENC_N, sizeof(float));
   c->dec = (float *)calloc(LL_DEC_N, sizeof(float));
   c->ob = (float *)calloc(LL_OUTB_N, sizeof(float));
   c->ctx = (float *)calloc(LL_CTX_N, sizeof(float));
-  c->front = (float *)calloc(LL_FRONT, sizeof(float));
+  c->front = (float *)calloc((size_t)c->frontN, sizeof(float));
   c->nenc = (float *)calloc(LL_ENC_N, sizeof(float));
   c->ndec = (float *)calloc(LL_DEC_N, sizeof(float));
   c->nob = (float *)calloc(LL_OUTB_N, sizeof(float));
   c->nctx = (float *)calloc(LL_CTX_N, sizeof(float));
-  c->nfront = (float *)calloc(LL_FRONT, sizeof(float));
-  if (!c->ring || !c->chunkIn || !c->chunkOut || !c->enc || !c->dec || !c->ob || !c->ctx ||
+  c->nfront = (float *)calloc((size_t)c->frontN, sizeof(float));
+  if (!c->ring || !c->chunkIn || !c->chunkOut || !c->b16 || !c->enc || !c->dec || !c->ob || !c->ctx ||
       !c->front || !c->nenc || !c->ndec || !c->nob || !c->nctx || !c->nfront) {
     return c; // ready 仍为 0，上层回退 WSOLA
   }
@@ -305,8 +323,9 @@ int rb_llvc_partial(rb_llvc *ctx) { return ctx ? ctx->b16N : 0; }
 
 int rb_llvc_flush(rb_llvc *ctx) {
   if (!ctx || !ctx->ready || ctx->b16N <= 0) return 0;
-  if (ctx->b16N < LL_CHUNK) memset(ctx->b16 + ctx->b16N, 0, (size_t)(LL_CHUNK - ctx->b16N) * sizeof(float));
-  memcpy(ctx->chunkIn, ctx->b16, LL_CHUNK * sizeof(float));
+  if (ctx->b16N < ctx->chunk)
+    memset(ctx->b16 + ctx->b16N, 0, (size_t)(ctx->chunk - ctx->b16N) * sizeof(float));
+  memcpy(ctx->chunkIn, ctx->b16, (size_t)ctx->chunk * sizeof(float));
   ctx->b16N = 0;
   if (!ll_run(ctx)) return 0;
   emit_chunk(ctx);
@@ -323,12 +342,12 @@ void rb_llvc_reset(rb_llvc *ctx) {
   ctx->ringR = 0;
   memset(ctx->dl, 0, sizeof(ctx->dl));
   memset(ctx->dl2, 0, sizeof(ctx->dl2));
-  memset(ctx->b16, 0, sizeof(ctx->b16));
+  memset(ctx->b16, 0, (size_t)ctx->chunk * 4 * sizeof(float));
   if (ctx->enc) memset(ctx->enc, 0, (size_t)LL_ENC_N * sizeof(float));
   if (ctx->dec) memset(ctx->dec, 0, (size_t)LL_DEC_N * sizeof(float));
   if (ctx->ob) memset(ctx->ob, 0, (size_t)LL_OUTB_N * sizeof(float));
   if (ctx->ctx) memset(ctx->ctx, 0, (size_t)LL_CTX_N * sizeof(float));
-  if (ctx->front) memset(ctx->front, 0, (size_t)LL_FRONT * sizeof(float));
+  if (ctx->front) memset(ctx->front, 0, (size_t)ctx->frontN * sizeof(float));
 }
 
 int rb_llvc_process(rb_llvc *ctx, const float *in48, int frames, float *out48, int outCap) {
@@ -342,14 +361,14 @@ int rb_llvc_process(rb_llvc *ctx, const float *in48, int frames, float *out48, i
       // 48k → 16k：先过低通延迟线，每 3 个取 1 个
       ctx->dl[ctx->dlw] = in48[i];
       ctx->dlw = (ctx->dlw + 1) % RES_TAPS;
-      if (++ctx->decPhase >= 3) {
+      if (++ctx->decPhase >= ctx->decim) {
         ctx->decPhase = 0;
-        float s = res_dot(ctx->dl, ctx->dlw);
+        float s = res_dot(ctx->h, ctx->dl, ctx->dlw);
         ctx->b16[ctx->b16N++] = s;
-        if (ctx->b16N >= LL_CHUNK) {
-          memcpy(ctx->chunkIn, ctx->b16, LL_CHUNK * sizeof(float));
-          int keep = ctx->b16N - LL_CHUNK;
-          if (keep > 0) memmove(ctx->b16, ctx->b16 + LL_CHUNK, (size_t)keep * sizeof(float));
+        if (ctx->b16N >= ctx->chunk) {
+          memcpy(ctx->chunkIn, ctx->b16, (size_t)ctx->chunk * sizeof(float));
+          int keep = ctx->b16N - ctx->chunk;
+          if (keep > 0) memmove(ctx->b16, ctx->b16 + ctx->chunk, (size_t)keep * sizeof(float));
           ctx->b16N = keep;
           CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
           if (ll_run(ctx)) emit_chunk(ctx);
@@ -385,7 +404,7 @@ void rb_llvc_reset_ring(rb_llvc *ctx) {
   // 新旧采样率下这些数据的"时间轴"不一样，留着就是错位。
   memset(ctx->dl, 0, sizeof(ctx->dl));
   memset(ctx->dl2, 0, sizeof(ctx->dl2));
-  memset(ctx->b16, 0, sizeof(ctx->b16));
+  memset(ctx->b16, 0, (size_t)ctx->chunk * 4 * sizeof(float));
   ctx->dlw = 0;
   ctx->dl2w = 0;
   ctx->decPhase = 0;
@@ -417,6 +436,7 @@ void rb_llvc_destroy(rb_llvc *ctx) {
   free(ctx->ring);
   free(ctx->chunkIn);
   free(ctx->chunkOut);
+  free(ctx->b16);
   free(ctx->enc);
   free(ctx->dec);
   free(ctx->ob);

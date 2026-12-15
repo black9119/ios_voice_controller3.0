@@ -94,3 +94,6 @@ wrapper 就是把 `prev_front_ctx` 和 `input_chunk` 拼成 240 样本送进 `Ne
 - `RbLlvc.m` 的重采样是 96 抽头 Blackman 窗低通（截止 7.68kHz），
   48k→16k→48k 往返相关 0.9992、增益误差 0.08%、群延迟 1.92ms，
   6.5kHz 以内平直，9kHz 以上压到 -66dB 以下。
+---
+
+24k 分支（chunk 624 / 2 倍重采样 / `ll_ssb1050`）见 `docs/LLVC_24k接入说明.md`。

@@ -387,10 +387,12 @@ class _BCallScreenState extends State<BCallScreen> {
 
   Future<void> _openFineTune() async {
     double value = Globals.presetOffset;
+    // 增益：没调过就用模型默认（24k 1.10），调过就用上次的值
+    double gain = Globals.llvcGain > 0.1 ? Globals.llvcGain : 0.89;
     final double? result = await showCupertinoModalPopup<double>(
       context: context,
       builder: (BuildContext c) => Container(
-        height: 220,
+        height: 320,
         decoration: const BoxDecoration(
           color: Color(0xF21C1C1E),
           borderRadius: BorderRadius.vertical(top: Radius.circular(14)),
@@ -432,6 +434,27 @@ class _BCallScreenState extends State<BCallScreen> {
                 ),
                 const Text(
                   '在当前预设上整体压低沉或抬尖一点，范围 ±3 半音',
+                  style: TextStyle(color: _grey, fontSize: 12),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '输出增益 ${gain.toStringAsFixed(2)}×',
+                  style: const TextStyle(color: Colors.white, fontSize: 15),
+                ),
+                Slider(
+                  value: gain,
+                  min: 0.6,
+                  max: 2.4,
+                  divisions: 36,
+                  activeColor: const Color(0xFF0A84FF),
+                  // 只动 LLVC 的输出电平，立刻生效，不用挂断重连
+                  onChanged: (double v) {
+                    setLocal(() => gain = v);
+                    _zego.setNativeVoiceGain(v);
+                  },
+                ),
+                const Text(
+                  '变声输出音量。觉得比原声小就往上推，发炸就往下减',
                   style: TextStyle(color: _grey, fontSize: 12),
                 ),
               ],

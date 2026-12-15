@@ -665,6 +665,12 @@ class ZegoService {
         voice: osSupportsVoice ? Globals.voiceModel : '',
         inline: true,
       );
+      // 增益覆盖：上一通调过就续上，否则用模型自带默认
+      if (Globals.llvcGain > 0.1) {
+        await RbVoice.instance.setGain(Globals.llvcGain);
+      }
+      RbVoice.instance.logf(
+          'LLVC 增益=${Globals.llvcGain > 0.1 ? Globals.llvcGain.toStringAsFixed(2) : "模型默认"}');
       // 耳返状态跟着全局开关走：上一通开着的，这一通接着开
       await RbVoice.instance.setSidetone(
           on: Globals.sidetoneEnabled, volume: Globals.sidetoneVolume);
@@ -742,6 +748,20 @@ class ZegoService {
     if (volume != null) Globals.sidetoneVolume = volume;
     await RbVoice.instance
         .setSidetone(on: on, volume: Globals.sidetoneVolume);
+  }
+
+  /// 实时改 LLVC 输出增益（0.1~4.0）。0 表示交回模型默认值。
+  /// 24k 默认 1.10、16k 默认 1.30，都是按闸门实测的等响度值。
+  Future<void> setNativeVoiceGain(double gain) async {
+    final double g = gain <= 0.1 ? 0.0 : gain.clamp(0.1, 4.0).toDouble();
+    Globals.llvcGain = g;
+    if (g <= 0.1) return;
+    try {
+      await RbVoice.instance.setGain(g);
+      RbVoice.instance.logf('增益改为 ${g.toStringAsFixed(2)}');
+    } catch (e) {
+      debugPrint('[RbVoice] 改增益失败: $e');
+    }
   }
 
   /// 实时改音调：正值升调（偏女），负值降调（偏男），0 为原声

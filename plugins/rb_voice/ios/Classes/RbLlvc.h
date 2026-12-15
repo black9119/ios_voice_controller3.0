@@ -25,11 +25,13 @@ int rb_llvc_platform_supported(void);
 int rb_llvc_is_ready(rb_llvc *ctx);
 
 /// 创建并装载。modelPath 为模型绝对路径（.onnx）。
-/// 输入输出签名固定为：
-///   in : input_chunk[416] enc_buf[1,512,510] dec_buf[1,2,13,256]
-///        out_buf[1,512,4] convnet_pre_ctx[1,1,24] prev_front_ctx[32]
-///   out: output[416] next_enc_buf next_dec_buf next_out_buf
-///        next_convnet_pre_ctx next_prev_front_ctx
+/// 采样率由文件名判定：含 "_24k" 走 24k，否则 16k。两套签名只有样本数不同：
+///
+///   16k：input_chunk[416]  prev_front_ctx[32]  output[416]   （chunk 26ms，抽取/插值 3 倍）
+///   24k：input_chunk[624]  prev_front_ctx[48]  output[624]   （chunk 26ms，抽取/插值 2 倍）
+///
+/// 其余四个状态张量两种采样率完全一致（帧数/感受野不随采样率变）：
+///   enc_buf[1,512,510]  dec_buf[1,2,13,256]  out_buf[1,512,4]  convnet_pre_ctx[1,1,24]
 rb_llvc *rb_llvc_create(const char *modelPath);
 
 /// 输入 48k 单声道 float，输出 48k 单声道 float，返回写出样本数。

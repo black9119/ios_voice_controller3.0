@@ -226,6 +226,8 @@ class Globals {
   /// 通话里没法对话；LLVC 每 26ms 一块、端到端约 35ms，可以正常你来我往。
   static const List<List<String>> llvcVoiceModels = <List<String>>[
     <String>['ll_f8312', '女声 · 真声级'],
+    // 中文 24k：一块 26ms/624 样本，原生按文件名里的 _24k 自动切速率
+    <String>['ll_ssb1050', '女声 · 中文 24k'],
   ];
 
   /// 是否启用系统 VPIO（VoiceProcessingIO）。
@@ -241,6 +243,9 @@ class Globals {
 
   /// 耳返音量（0~1.5）
   static double sidetoneVolume = 0.6;
+  /// LLVC 输出增益覆盖：0 = 用模型自带默认（16k 1.30 / 24k 1.10）。
+  /// 真机上调音量走这个，改完立刻生效，不用重编。
+  static double llvcGain = 0.0;
 
   /// 这个音色是不是走 LLVC（原生按前缀选引擎，Dart 侧只用来分组显示）
   static bool isLlvc(String id) => id.startsWith('ll_');

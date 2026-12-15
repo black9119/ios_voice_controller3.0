@@ -138,6 +138,8 @@ static int rb_perm_int(void) {
   BOOL _llvcPrimed;
   /// 上次打性能日志时的块数，每 128 块（约 3.3 秒）打一次
   int _llvcLoggedBlocks;
+  /// 运行期增益覆盖（0=用模型自带的：16k 1.30 / 24k 1.10）
+  float _llvcGain;
   /// 采集电平累计（每 3 秒结算一次）
   double _inSumSq;
   int _inN;
@@ -361,6 +363,20 @@ static int rb_perm_int(void) {
         result(nil);
       });
     });
+  } else if ([call.method isEqualToString:@"setGain"]) {
+    // 真机上调音量用：不用重编，Dart 侧 RbVoice.setGain 直接生效。
+    // 合法区间跟 C 侧一致（0.1~4.0），超界忽略。
+    NSNumber *g = nil;
+    if ([call.arguments isKindOfClass:[NSDictionary class]]) {
+      g = ((NSDictionary *)call.arguments)[@"gain"];
+    }
+    if (g && g.floatValue > 0.1f && g.floatValue < 4.0f) {
+      _llvcGain = g.floatValue;
+      rb_llvc *ctx = _llvc;
+      if (ctx) rb_llvc_set_gain(ctx, _llvcGain);
+      rb_flog(@"LLVC 增益设为 %.2f", _llvcGain);
+    }
+    result(nil);
   } else if ([call.method isEqualToString:@"playProbe"]) {
     [self playProbe];
     result(nil);
@@ -584,6 +600,8 @@ static int rb_perm_int(void) {
       _llvcReady = (_llvc && rb_llvc_is_ready(_llvc)) ? YES : NO;
       _llvcPrimed = NO;
       _llvcLoggedBlocks = 0;
+      // 通话中调过的增益要能续上，否则换一次音色就被模型默认值盖回去
+      if (_llvc && _llvcGain > 0.1f) rb_llvc_set_gain(_llvc, _llvcGain);
       rb_log_footprint([NSString stringWithFormat:@"装载LLVC %@ 后", v]);
       rb_flog(@"LLVC 音色 %@ 装载结果=%d", _voice, (int)_llvcReady);
       return;
@@ -620,8 +638,8 @@ static int rb_perm_int(void) {
 
 /// LLVC 模型路径解析。优先级：
 ///   1. 沙盒 Documents/rvc/<voice>.onnx         （用 AFC/文件 App 自己塞的，方便换音色不重装）
-///   2. 沙盒 Documents/rvc/llvc_<short>_16k.onnx
-///   3. 包内 flutter_assets/assets/llvc/llvc_<short>_16k.onnx
+///   2. 沙盒 Documents/rvc/llvc_<short>_24k.onnx（有就优先）→ 再看 _16k.onnx
+///   3. 包内 flutter_assets/assets/llvc/llvc_<short>_24k.onnx → 再看 _16k.onnx
 /// 音色 id 形如 ll_f8312，short 即 f8312。
 ///
 /// 坑：Flutter 3.x 之后 flutter_assets 不再放 Runner.app 根目录，而是塞进
@@ -635,9 +653,12 @@ static int rb_perm_int(void) {
   NSString *a = [dir stringByAppendingPathComponent:[voice stringByAppendingString:@".onnx"]];
   if ([fm fileExistsAtPath:a]) return a;
   NSString *shortId = [voice hasPrefix:@"ll_"] ? [voice substringFromIndex:3] : voice;
-  NSString *file = [NSString stringWithFormat:@"llvc_%@_16k.onnx", shortId];
-  NSString *b = [dir stringByAppendingPathComponent:file];
-  if ([fm fileExistsAtPath:b]) return b;
+  // 24k 优先：原生侧按文件名里的 "_24k" 自动切到 chunk 624 / front 48 / 2 倍重采样，
+  // 所以这里只负责"有 24k 就用 24k，没有才回退 16k"，不用另开接口。
+  NSArray<NSString *> *files = @[
+    [NSString stringWithFormat:@"llvc_%@_24k.onnx", shortId],
+    [NSString stringWithFormat:@"llvc_%@_16k.onnx", shortId]
+  ];
 
   NSString *main = [NSBundle mainBundle].bundlePath;
   NSMutableArray<NSString *> *roots = [NSMutableArray array];
@@ -651,26 +672,32 @@ static int rb_perm_int(void) {
     NSString *fw = [NSBundle bundleForClass:fvc].bundlePath;
     if (fw.length) [roots addObject:[fw stringByAppendingPathComponent:@"flutter_assets/assets/llvc"]];
   }
-  for (NSString *r in roots) {
-    NSString *c = [r stringByAppendingPathComponent:file];
-    if ([fm fileExistsAtPath:c]) {
-      rb_flog(@"LLVC 模型命中 %@", c);
-      return c;
-    }
-  }
 
-  // 兜底：包内递归找同名文件（只在前面全落空时跑一次，代价可接受）
-  NSDirectoryEnumerator *en = [fm enumeratorAtPath:main];
-  NSInteger guard = 0;
-  for (NSString *rel in en) {
-    if (++guard > 20000) break;
-    if ([[rel lastPathComponent] isEqualToString:file]) {
-      NSString *full = [main stringByAppendingPathComponent:rel];
-      rb_flog(@"LLVC 模型递归命中 %@", full);
-      return full;
+  for (NSString *file in files) {
+    NSString *b = [dir stringByAppendingPathComponent:file];
+    if ([fm fileExistsAtPath:b]) return b;
+
+    for (NSString *r in roots) {
+      NSString *c = [r stringByAppendingPathComponent:file];
+      if ([fm fileExistsAtPath:c]) {
+        rb_flog(@"LLVC 模型命中 %@", c);
+        return c;
+      }
+    }
+
+    // 兜底：包内递归找同名文件（只在前面全落空时跑一次，代价可接受）
+    NSDirectoryEnumerator *en = [fm enumeratorAtPath:main];
+    NSInteger guard = 0;
+    for (NSString *rel in en) {
+      if (++guard > 20000) break;
+      if ([[rel lastPathComponent] isEqualToString:file]) {
+        NSString *full = [main stringByAppendingPathComponent:rel];
+        rb_flog(@"LLVC 模型递归命中 %@", full);
+        return full;
+      }
     }
   }
-  rb_flog(@"LLVC 模型四种路径全落空：%@（沙盒/新布局/旧布局/递归）", file);
+  rb_flog(@"LLVC 模型四种路径全落空：%@（沙盒/新布局/旧布局/递归）", [files componentsJoinedByString:@","]);
   return nil;
 }
 

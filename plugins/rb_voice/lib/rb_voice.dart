@@ -217,6 +217,20 @@ class RbVoice {
     } catch (_) {}
   }
 
+  /// 实时改 LLVC 输出增益（0.1~4.0，越界忽略）。
+  ///
+  /// 真机上调音量用，改完立刻生效，不用重编：
+  ///   24k 模型默认 1.10，16k 模型默认 1.30，都是按闸门实测的电平等响度值。
+  /// 如果你觉得比原声小，往上加 0.2~0.4 试；觉得发炸往下减。
+  Future<void> setGain(double gain) async {
+    await _hook();
+    try {
+      await _channel.invokeMethod<void>('setGain', <String, dynamic>{
+        'gain': gain,
+      });
+    } catch (_) {}
+  }
+
   Future<void> stop() async {
     try {
       await _channel.invokeMethod<void>('stop');
