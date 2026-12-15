@@ -30,7 +30,7 @@
 /// T、dim、upp(sr) 全部在装载时从模型输入形状里读，不写死。
 /// 分片与相位规则和云端服务端完全一致：
 ///   · 非重叠 T 帧（2.32 秒）分片，帧移 10ms（16k/160）
-///   · ph0 跨片累计：ph_next = (ph0 + Σf0/upp) mod 1
+///   · ph0 跨片累计：ph_next = (ph0 + Σf0*upp/sr) mod 1  （= Σf0/100，10ms 一帧）
 ///   · nz / zn 必须是随机高斯，不能清零（清零＝嗡嗡金属音）
 /// ---------------------------------------------------------------
 
@@ -749,7 +749,9 @@ static int rb_infer(rb_rvc *c, const float *x16, int n16, int frames, int padTo)
   // 相位累计
   double sum = 0.0;
   for (int t = 0; t < Lr; t++) sum += c->f0buf[t];
-  c->ph = (float)fmod((double)c->ph + sum / (double)c->upp, 1.0);
+  // v36：每帧相位增量 = f0/sr*upp = f0/100（sr = upp*100）。原写成 sum/upp
+  // （f0/400）小了 4 倍，跨片接缝处正弦初相每次都被算错，产生咔哒被 20ms 交叉淡化勉强盖住。
+  c->ph = (float)fmod((double)c->ph + sum * (double)c->upp / (double)c->sr, 1.0);
 
   // 提亮 + 归一化（与云端一致：按整片峰值归一到 0.95）
   rb_brighten(c, c->outY, nOut);
