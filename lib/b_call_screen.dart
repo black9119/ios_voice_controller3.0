@@ -246,7 +246,12 @@ class _BCallScreenState extends State<BCallScreen> {
       final bool ok = await _zego.setVoiceModel(id);
       timing = ok ? '' : '（通话中不切引擎，下一通生效）';
     }
-    _snack(id.isEmpty ? '已切回原声$timing' : '${Globals.voiceLabel(id)}$timing');
+    // v35：只有没装 T32 小块的旧 RVC 才会在接听那一刻被换成 LLVC 默认音色。
+    final String note =
+        (id.isNotEmpty && !Globals.isLlvc(id) && !Globals.hasFastRvc(id))
+            ? '  · 缺 T32 小块，接听时会自动换成 ${Globals.voiceLabel(Globals.llvcVoiceModels.first[0])}'
+            : '';
+    _snack(id.isEmpty ? '已切回原声$timing' : '${Globals.voiceLabel(id)}$timing$note');
   }
 
   Future<void> _openPresetPicker() async {

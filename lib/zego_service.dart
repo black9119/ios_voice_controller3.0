@@ -637,14 +637,18 @@ class ZegoService {
       }
       return;
     }
-    // 兜底：通话里只有 LLVC 能实时用。RVC 要凑满 2.32 秒才出声，选了 RVC 音色
-    // 或者压根没选，表现出来就是「延迟巨大」或「根本不变声」。这里强制收敛到
-    // LLVC 默认音色，绝不把 2.3 秒延迟的引擎放进一通实时电话里。
-    if (!Globals.isLlvc(Globals.voiceModel)) {
+    // 兜底：LLVC 能实时用；RVC 只有在装了 T=32 小块（<id>_gen_T32.onnx，
+    // 0.32s 一块）时才允许进实时通话。没有快块的旧 RVC（2.32 秒一块）或者
+    // 压根没选，仍然强制收敛到 LLVC 默认音色，绝不把 2.3 秒延迟的引擎放进
+    // 一通实时电话里。v35：v34 以前这里一刀切把 01–20 全挡掉，T32 模型推上去
+    // 也永远不会被用到。
+    if (!Globals.isLlvc(Globals.voiceModel) && !Globals.hasFastRvc(Globals.voiceModel)) {
       final String forced = Globals.llvcVoiceModels.first[0];
       RbVoice.instance.logf(
           '音色「${Globals.voiceModel.isEmpty ? "未选" : Globals.voiceModel}」不适合实时通话，本通改用 $forced');
       await Globals.saveVoiceModel(forced);
+    } else if (!Globals.isLlvc(Globals.voiceModel)) {
+      RbVoice.instance.logf('实时音色：${Globals.voiceModel}（T=32 小块，RVC 40k）');
     }
     try {
       RbVoice.instance.onPcm = _onNativePcm;

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io' show File, Platform;
 import 'dart:math' as math;
 
 import 'package:shared_preferences/shared_preferences.dart';
@@ -249,6 +250,16 @@ class Globals {
 
   /// 这个音色是不是走 LLVC（原生按前缀选引擎，Dart 侧只用来分组显示）
   static bool isLlvc(String id) => id.startsWith('ll_');
+
+  /// v35：这条 RVC 音色是否装了 T=32 小块模型（<id>_gen_T32.onnx，约 0.32s 一块）。
+  /// 只有带 T32 的 RVC 才允许进实时通话；没有的仍按老逻辑收敛到 LLVC。
+  /// 原生 RbRvc 的沙盒目录固定是 Documents/rvc/，iOS 下 HOME 即 App 容器根目录。
+  static bool hasFastRvc(String id) {
+    if (id.isEmpty || isLlvc(id)) return false;
+    final String? home = Platform.environment['HOME'];
+    if (home == null || home.isEmpty) return false;
+    return File('$home/Documents/rvc/${id}_gen_T32.onnx').existsSync();
+  }
 
   static String voiceLabel(String id) {
     for (final List<String> m in voiceModels) {
