@@ -407,7 +407,17 @@ static int rb_read_gen_shape(rb_rvc *c) {
 static int rb_voice_key(const char *voice) {
   int v = atoi(voice ? voice : "0");
   if (v >= 11 && v <= 20) return 15;
-  return 0;
+  // v37：01–04 是自训四音色。RVC 只换音色不换基频，不变调四条会以同一个调门
+  // 出来（听起来像同一个人）。按各目标人中位 f0 ÷ 常用男声基准 125Hz 换算半音：
+  //   01 少年男 SSB0736 171Hz → +5    02 中年男 SSB1383 109Hz → -2
+  //   03 青年女 SSB1008 270Hz → +13   04 老年女 SSB1050 220Hz → +10
+  switch (v) {
+    case 1: return 5;
+    case 2: return -2;
+    case 3: return 13;
+    case 4: return 10;
+    default: return 0;
+  }
 }
 
 // 引擎配置：记录这台机器上 ANE 是否可用，避免每次装载都重新探测（探测会触发 CoreML 编译）
