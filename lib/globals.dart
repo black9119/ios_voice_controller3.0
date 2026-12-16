@@ -229,6 +229,10 @@ class Globals {
     <String>['ll_f8312', '女声 · 真声级'],
     // 中文 24k：一块 26ms/624 样本，原生按文件名里的 _24k 自动切速率
     <String>['ll_ssb1050', '女声 · 中文 24k'],
+    <String>['ll_01', '少年男 · 01 24k'],
+    <String>['ll_02', '中年男 · 02 24k'],
+    <String>['ll_03', '青年女 · 03 24k'],
+    <String>['ll_04', '老年女 · 04 24k'],
   ];
 
   /// 是否启用系统 VPIO（VoiceProcessingIO）。
