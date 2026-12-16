@@ -188,30 +188,11 @@ class Globals {
     await prefs.setInt(_kDenoiseLevel, level);
   }
 
-  // ======== 端侧 RVC 音色（仅在 iOS 16+ 且模型就位时生效） ========
-  /// 可选音色：id 对应 App 沙盒 Documents/rvc/<id>.mlmodelc
-  static const List<List<String>> voiceModels = <List<String>>[
-    <String>['01', '青年男声'],
-    <String>['02', '少年偏瘦男声'],
-    <String>['03', '男声09号'],
-    <String>['04', '沙哑烟嗓'],
-    <String>['05', '男声01号'],
-    <String>['06', '男声02号'],
-    <String>['07', '男声03号'],
-    <String>['08', '男声06号'],
-    <String>['09', '男声07号'],
-    <String>['10', '男声10号'],
-    <String>['11', '可可'],
-    <String>['12', '石榴'],
-    <String>['13', '学姐'],
-    <String>['14', '佩佩'],
-    <String>['15', '云儿'],
-    <String>['16', '小秋少羽'],
-    <String>['17', '婉心'],
-    <String>['18', '诗韵'],
-    <String>['19', 'OI'],
-    <String>['20', '雅琳御姐'],
-  ];
+  // ======== 端侧 RVC 音色 ========
+  /// v39：整表清空。RVC 单句要凑满 2.32 秒才出音，实时通话里没法对话，
+  /// 这 20 条既没有可用模型、又会让用户以为在变声，全部下架。
+  /// 原生 RbRvc 代码保留，但 UI 不再产生任何非 ll_ 的 id，走不到。
+  static const List<List<String>> voiceModels = <List<String>>[];
 
   /// 当前音色 id，空字符串 = 不启用 RVC（走 WSOLA 变调）
   static String voiceModel = '';
@@ -223,16 +204,15 @@ class Globals {
   /// 模型文件：assets/llvc/llvc_<id>_16k.onnx（打进包），
   /// 也可放 Documents/rvc/<id>.onnx 覆盖（换音色不用重装）。
   ///
-  /// 与上面 20 个 RVC 音色的本质区别：RVC 要凑满 2.32 秒才出声，
-  /// 通话里没法对话；LLVC 每 26ms 一块、端到端约 35ms，可以正常你来我往。
+  /// v39：只留四条。ll_f8312 是原来的「女声 · 真声级」；
+  /// 后三条是用 OpenVoice V2 当教师、156 对 16k 平行语料蒸馏 40 epoch 重训的
+  /// （v08 青年女 / v11 中年男 / v18 高龄女），四条全部随包发布。
+  /// 旧 24k 的 ll_ssb1050 与 ll_01~ll_04 热加载槽位已下架。
   static const List<List<String>> llvcVoiceModels = <List<String>>[
     <String>['ll_f8312', '女声 · 真声级'],
-    // 中文 24k：一块 26ms/624 样本，原生按文件名里的 _24k 自动切速率
-    <String>['ll_ssb1050', '女声 · 中文 24k'],
-    <String>['ll_01', '少年男 · 01 24k'],
-    <String>['ll_02', '中年男 · 02 24k'],
-    <String>['ll_03', '青年女 · 03 24k'],
-    <String>['ll_04', '老年女 · 04 24k'],
+    <String>['ll_v08', '女声 · 真声级 2'],
+    <String>['ll_v11', '男声 · 中年厚'],
+    <String>['ll_v18', '女声 · 高龄'],
   ];
 
   /// 是否启用系统 VPIO（VoiceProcessingIO）。
@@ -310,6 +290,15 @@ class Globals {
       await prefs.setString(_kVoiceModel, voiceModel);
       await prefs.setString(_kPresetId, presetId);
       await prefs.setBool(_kLlvcMigrated, true);
+    }
+    // v39：本地存着的音色如果已不在表里（旧 ll_ssb1050、ll_01~04 或 RVC 01~20），
+    // 直接落回原声，避免「显示原声却还去装一个包里没有的模型」。
+    final bool known = voiceModel.isEmpty ||
+        voiceModels.any((List<String> m) => m[0] == voiceModel) ||
+        llvcVoiceModels.any((List<String> m) => m[0] == voiceModel);
+    if (!known) {
+      voiceModel = '';
+      await prefs.setString(_kVoiceModel, voiceModel);
     }
     final double? base = prefs.getDouble(_kMyBase);
     myBaseHz = (base != null && base >= 60 && base <= 400) ? base : 125.0;
