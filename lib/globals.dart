@@ -204,16 +204,21 @@ class Globals {
   /// 模型文件：assets/llvc/llvc_<id>_16k.onnx（打进包），
   /// 也可放 Documents/rvc/<id>.onnx 覆盖（换音色不用重装）。
   ///
-  /// v39：只留四条。ll_f8312 是原来的「女声 · 真声级」；
-  /// 后三条是用 OpenVoice V2 当教师、156 对 16k 平行语料蒸馏 40 epoch 重训的
-  /// （v08 青年女 / v11 中年男 / v18 高龄女），四条全部随包发布。
-  /// 旧 24k 的 ll_ssb1050 与 ll_01~ll_04 热加载槽位已下架。
+  /// v40：只留三条，按年龄/性别重命名并随包发布。
+  ///   ll_true_voice  真声级（原 ll_f8312 基线）
+  ///   ll_mid_male    中年男声
+  ///   ll_old_female  老年女声
+  /// 模型文件同名：assets/llvc/llvc_<short>_16k.onnx。
+  /// 旧 24k / RVC / v08-v11-v18 旧命名全部下架。
   static const List<List<String>> llvcVoiceModels = <List<String>>[
-    <String>['ll_f8312', '女声 · 真声级'],
-    <String>['ll_v08', '女声 · 真声级 2'],
-    <String>['ll_v11', '男声 · 中年厚'],
-    <String>['ll_v18', '女声 · 高龄'],
+    <String>['ll_true_voice', '真声级'],
+    <String>['ll_mid_male', '中年男声'],
+    <String>['ll_old_female', '老年女声'],
   ];
+
+  /// v40：通话免提（扬声器）状态。A/B 端共享，接听推流后按这个状态重设路由，
+  /// 避免「呼叫中就点了免提，对方一接通又被 startPublish 强制打回听筒」。
+  static bool speakerOn = false;
 
   /// 是否启用系统 VPIO（VoiceProcessingIO）。
   ///
@@ -291,7 +296,19 @@ class Globals {
       await prefs.setString(_kPresetId, presetId);
       await prefs.setBool(_kLlvcMigrated, true);
     }
-    // v39：本地存着的音色如果已不在表里（旧 ll_ssb1050、ll_01~04 或 RVC 01~20），
+    // v40：旧 id 映射到按年龄/性别重命名后的新 id，老用户升级后音色不丢。
+    const Map<String, String> legacyIds = <String, String>{
+      'll_f8312': 'll_true_voice',
+      'll_v08': 'll_true_voice',
+      'll_v11': 'll_mid_male',
+      'll_v18': 'll_old_female',
+    };
+    final String? mapped = legacyIds[voiceModel];
+    if (mapped != null) {
+      voiceModel = mapped;
+      await prefs.setString(_kVoiceModel, voiceModel);
+    }
+    // v40：本地存着的音色如果已不在表里（旧 ll_ssb1050、ll_01~04 或 RVC 01~20），
     // 直接落回原声，避免「显示原声却还去装一个包里没有的模型」。
     final bool known = voiceModel.isEmpty ||
         voiceModels.any((List<String> m) => m[0] == voiceModel) ||

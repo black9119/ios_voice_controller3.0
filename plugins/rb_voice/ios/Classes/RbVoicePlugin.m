@@ -363,6 +363,23 @@ static int rb_perm_int(void) {
         result(nil);
       });
     });
+  } else if ([call.method isEqualToString:@"setSpeaker"]) {
+    // v40：免提按钮。Zego 的 setAudioRouteToSpeaker 在本 App 的原生会话
+    // （PlayAndRecord/VoiceChat + 自己的 override）里会被覆盖，这里直接对
+    // 共享 AVAudioSession 做 PortOverride，开=扬声器，关=回到听筒。
+    BOOL on = NO;
+    if ([call.arguments isKindOfClass:[NSDictionary class]]) {
+      id v = ((NSDictionary *)call.arguments)[@"on"];
+      if ([v isKindOfClass:[NSNumber class]]) on = [v boolValue];
+    }
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    NSError *spErr = nil;
+    AVAudioSessionPortOverride ov = on ? AVAudioSessionPortOverrideSpeaker
+                                       : AVAudioSessionPortOverrideNone;
+    [session overrideOutputAudioPort:ov error:&spErr];
+    rb_flog(@"免提=%@ 路由=%@ %@", on ? @"开(扬声器)" : @"关(听筒)",
+            [self routeDescription], spErr ? spErr.localizedDescription : @"");
+    result(@(spErr == nil));
   } else if ([call.method isEqualToString:@"setGain"]) {
     // 真机上调音量用：不用重编，Dart 侧 RbVoice.setGain 直接生效。
     // 合法区间跟 C 侧一致（0.1~4.0），超界忽略。

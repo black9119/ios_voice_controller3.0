@@ -365,8 +365,9 @@ class ZegoService {
       if (bt) {
         RbVoice.instance.logf('Zego: 蓝牙耳机在，保持系统路由不干预');
       } else {
-        await ZegoExpressEngine.instance.setAudioRouteToSpeaker(false);
-        RbVoice.instance.logf('Zego: 已设听筒路由（外放会自激回声，需要时界面手动切）');
+        await setSpeaker(Globals.speakerOn);
+        RbVoice.instance.logf(
+            'Zego: 通话路由=${Globals.speakerOn ? "免提(扬声器)" : "听筒"}（按界面按钮状态）');
       }
       // 耳机（蓝牙/有线）场景回声本来就很小，AEC 再用 Aggressive 会连自己的字一起咬掉，
       // 变声后听起来"缺字、发虚"；免提/手机贴脸才需要 Aggressive。
@@ -527,6 +528,14 @@ class ZegoService {
     try {
       await _stopNativeCapture();
       await ZegoExpressEngine.instance.stopPublishingStream();
+      // v40：每一通结束都把免提复位到听筒，免得下一通无声外放
+      Globals.speakerOn = false;
+      try {
+        await ZegoExpressEngine.instance.setAudioRouteToSpeaker(false);
+      } catch (_) {}
+      try {
+        await RbVoice.instance.setSpeaker(false);
+      } catch (_) {}
       debugPrint('[Zego] 停止推流 $_streamId');
     } catch (e) {
       debugPrint('[Zego] 停止推流失败: $e');
@@ -744,6 +753,33 @@ class ZegoService {
     } catch (e) {
       debugPrint('[RbVoice] 采集关闭失败: $e');
     }
+  }
+
+  /// v40：免提开关。Zego 的 setAudioRouteToSpeaker 和原生 AVAudioSession
+  /// PortOverride 一起设：Zego 负责外放/听筒与自身音频设备同步，原生负责
+  /// 压过插件自己会话里的 override=None（否则只调 Zego 在本 App 里不生效）。
+  Future<void> setSpeaker(bool on) async {
+    Globals.speakerOn = on;
+    try {
+      await ZegoExpressEngine.instance.setAudioRouteToSpeaker(on);
+    } catch (e) {
+      debugPrint('[Zego] setAudioRouteToSpeaker 失败: $e');
+    }
+    bool ok = false;
+    try {
+      ok = await RbVoice.instance.setSpeaker(on);
+    } catch (e) {
+      debugPrint('[RbVoice] setSpeaker 失败: $e');
+    }
+    String route = '';
+    try {
+      final Map<String, dynamic> info = await RbVoice.instance.audioInfo();
+      route = (info['route'] ?? '').toString();
+    } catch (_) {}
+    final String msg =
+        '免提 ${on ? "开" : "关"} 原生=${ok ? "ok" : "failed"} 路由=$route';
+    RbVoice.instance.logf(msg);
+    debugPrint('[Audio] $msg');
   }
 
   /// 开/关耳返：B 端一边听对方，一边听自己变声后的效果

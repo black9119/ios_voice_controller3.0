@@ -46,6 +46,7 @@ class _BCallScreenState extends State<BCallScreen> {
   }
 
   Future<void> _init() async {
+    Globals.speakerOn = false; // v40：每次进来默认听筒
     _zego.onSignalReceived = _onSignal;
     await _zego.loginRoom('B_User');
     // 上次选过音色进页面就预热，接听那一刻直接是变声后的声音
@@ -357,6 +358,16 @@ class _BCallScreenState extends State<BCallScreen> {
     );
   }
 
+  /// v40：免提（扬声器外放）。和 A 端走同一套 Zego + 原生 AVAudioSession 路由。
+  Future<void> _toggleSpeaker() async {
+    final bool next = !Globals.speakerOn;
+    setState(() {});
+    await _zego.setSpeaker(next);
+    if (!mounted) return;
+    setState(() {});
+    _snack(next ? '免提已开（扬声器外放）' : '免提已关（听筒）');
+  }
+
   /// 耳返：把自己的变声结果放出来听。开着外放会啸叫，提示戴耳机。
   Future<void> _toggleSidetone() async {
     final bool next = !Globals.sidetoneEnabled;
@@ -626,6 +637,8 @@ class _BCallScreenState extends State<BCallScreen> {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: <Widget>[
                   _chipBox('降噪·$_denoiseText', Globals.denoiseOn, _toggleDenoise),
+                  const SizedBox(width: 8),
+                  _chipBox('免提', Globals.speakerOn, _toggleSpeaker),
                   const SizedBox(width: 8),
                   _chipBox('耳返', Globals.sidetoneEnabled, _toggleSidetone),
                 ],

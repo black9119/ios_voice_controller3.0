@@ -38,7 +38,6 @@ class _ACallScreenState extends State<ACallScreen> {
 
   bool _connected = false;
   bool _muted = false;
-  bool _speaker = false;
   bool _showKeypad = false;
   bool _ended = false;
 
@@ -53,6 +52,7 @@ class _ACallScreenState extends State<ACallScreen> {
   }
 
   Future<void> _startCall() async {
+    Globals.speakerOn = false; // 新一通默认听筒
     _zego.onSignalReceived = _onSignal;
     _zego.onCommandReceived = _onCommand;
     try {
@@ -113,8 +113,10 @@ class _ACallScreenState extends State<ACallScreen> {
   }
 
   Future<void> _toggleSpeaker() async {
-    setState(() => _speaker = !_speaker);
-    await ZegoExpressEngine.instance.setAudioRouteToSpeaker(_speaker);
+    final bool next = !Globals.speakerOn;
+    setState(() {});
+    await _zego.setSpeaker(next);
+    if (mounted) setState(() {});
   }
 
   Future<void> _toggleMute() async {
@@ -266,7 +268,7 @@ class _ACallScreenState extends State<ACallScreen> {
           mainAxisAlignment: MainAxisAlignment.center,
           children: <Widget>[
             _actionBtn(CupertinoIcons.speaker_3, '免提', _toggleSpeaker,
-                active: _speaker),
+                active: Globals.speakerOn),
             const SizedBox(width: 30),
             _actionBtn(CupertinoIcons.videocam, 'FaceTime 通话', null),
             const SizedBox(width: 30),

@@ -231,6 +231,21 @@ class RbVoice {
     } catch (_) {}
   }
 
+  /// v40：免提开关。直接改共享 AVAudioSession 的输出端口覆盖：
+  /// true = 扬声器外放，false = 回到听筒。返回原生是否设置成功。
+  Future<bool> setSpeaker(bool on) async {
+    await _hook();
+    try {
+      final bool? ok = await _channel.invokeMethod<bool>(
+        'setSpeaker',
+        <String, dynamic>{'on': on},
+      );
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> stop() async {
     try {
       await _channel.invokeMethod<void>('stop');

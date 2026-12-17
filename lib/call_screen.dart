@@ -210,10 +210,11 @@ class _CallScreenState extends State<CallScreen> {
             runSpacing: 20,
             children: [
               _buildActionBtn(CupertinoIcons.speaker_3, _isSpeakerOn ? '免提开' : '免提', () async {
+                final bool next = !_isSpeakerOn;
                 setState(() {
-                  _isSpeakerOn = !_isSpeakerOn;
+                  _isSpeakerOn = next;
                 });
-                await ZegoExpressEngine.instance.setAudioRouteToSpeaker(_isSpeakerOn);
+                await _zego.setSpeaker(next);
               }),
               _buildActionBtn(CupertinoIcons.mic_slash, _isMuted ? '取消静音' : '静音', () async {
                 setState(() {
