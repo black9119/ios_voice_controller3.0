@@ -210,9 +210,21 @@ class Globals {
   ///   ll_old_female  老年女声
   /// 模型文件同名：assets/llvc/llvc_<short>_16k.onnx。
   /// 旧 24k / RVC / v08-v11-v18 旧命名全部下架。
+  /// v41：六个「年龄 × 性别」槽位全部换成 AISHELL-3 干净语料重训版
+  /// （底噪 −46 ~ −74dB，旧 THCHS 版同口径只有 −52 ~ −59dB），真声级保留。
+  ///   ll_youth_male   青年男声
+  ///   ll_mid_male     中年男声
+  ///   ll_old_male     老年男声
+  ///   ll_youth_female 青年女声
+  ///   ll_mid_female   中年女声
+  ///   ll_old_female   老年女声
   static const List<List<String>> llvcVoiceModels = <List<String>>[
     <String>['ll_true_voice', '真声级'],
+    <String>['ll_youth_male', '青年男声'],
     <String>['ll_mid_male', '中年男声'],
+    <String>['ll_old_male', '老年男声'],
+    <String>['ll_youth_female', '青年女声'],
+    <String>['ll_mid_female', '中年女声'],
     <String>['ll_old_female', '老年女声'],
   ];
 
