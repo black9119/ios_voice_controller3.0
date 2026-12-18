@@ -81,6 +81,9 @@ typedef struct rb_llvc {
   float psTargetHz;  // 0 = 关闭移调
   float psSemis;     // 当前移调量（半音，带平滑）
   float psF0;        // 平滑后的输入基频
+  float psCand;      // 待确认的移调量
+  int psCandN;       // 连续一致窗数
+  float psSemisApplied; // 已下发给移调器的值
   float psAcc[1024]; // 基频估计用的累积窗（16k/24k 都用 1024 点，够 4 个 80Hz 周期）
   int psAccN;
   int psTick;
@@ -245,18 +248,35 @@ static inline double rb_lpf(rb_llvc *c, double x) {
 }
 
 /// 归一化自相关估基频。只用来算移调量，不进音频路径。
-/// 取「相关度达到峰值 90% 的最小周期」，而不是全局最大值 —— 全局最大常落在
-/// 2 倍周期上，估出来直接低一个八度（实测纯音 220Hz 会读成 110Hz），
-/// 移调量随之翻倍，人声就被拉到失真的位置。
-/// 返回 0 表示这一窗判为清音/静音，调用方保持上次的移调量不动。
-static float rb_ps_est_f0(const float *x, int n, int sr) {
+/// 三个坑都在真机上踩过：
+///   1) 不滤高频时自相关会锁到 385Hz 的谐波簇，移调量直接打到 -9 半音封顶；
+///   2) 停顿段/启动瞬态能量极低，估出来的值全是噪声；
+///   3) 取全局最大相关会落在 2 倍周期上，低一个八度。
+/// 所以：先两级一阶低通（约 450Hz）压掉谐波，再取「相关度达峰值 90% 的最小周期」，
+/// 最后和上一帧比较，跳超过 6 个半音就判为不可信，保持上一次的移调量。
+/// 返回 0 表示这一窗不可用。
+static float rb_ps_est_f0(const float *x, int n, int sr, float prev) {
   int lo = sr / 420;              // 420Hz 上限
   int hi = sr / 65;               // 65Hz 下限
   if (hi >= n - 8) hi = n - 8;
   if (lo < 3 || hi <= lo + 2) return 0.0f;
+
+  // 两级一阶低通，只做在副本上，音频路径不受影响
+  static float y[1024];
+  if (n > 1024) n = 1024;
+  double a = exp(-2.0 * 3.14159265358979 * 450.0 / (double)sr);
+  double y1 = 0.0, y2 = 0.0;
+  for (int i = 0; i < n; i++) {
+    y1 = (1.0 - a) * (double)x[i] + a * y1;
+    y2 = (1.0 - a) * y1 + a * y2;
+    y[i] = (float)y2;
+  }
+
   double e0 = 0.0;
-  for (int i = 0; i < n; i++) e0 += (double)x[i] * x[i];
-  if (e0 < 1e-6) return 0.0f;
+  for (int i = 0; i < n; i++) e0 += (double)y[i] * y[i];
+  // 能量门：RMS < -60dBFS 的窗直接不用（首块瞬态、换气、停顿都落在这里）
+  if (e0 / (double)n < 1e-6) return 0.0f;
+
   static float r[512];
   float rmax = 0.0f;
   int span = hi - lo + 1;
@@ -266,29 +286,37 @@ static float rb_ps_est_f0(const float *x, int n, int sr) {
     double acc = 0.0, e1 = 0.0;
     int m = n - lag;
     for (int i = 0; i < m; i++) {
-      acc += (double)x[i] * x[i + lag];
-      e1 += (double)x[i + lag] * x[i + lag];
+      acc += (double)y[i] * y[i + lag];
+      e1 += (double)y[i + lag] * y[i + lag];
     }
     float v = (e1 < 1e-9) ? 0.0f : (float)(acc / sqrt(e0 * e1));
     r[k] = v;
     if (v > rmax) rmax = v;
   }
-  if (rmax < 0.45f) return 0.0f;
+  if (rmax < 0.55f) return 0.0f;
   float thr = 0.90f * rmax;
+  float got = 0.0f;
   for (int k = 1; k + 1 < span; k++) {
     if (r[k] >= thr && r[k] >= r[k - 1] && r[k] >= r[k + 1]) {
       // 抛物线插值，把周期精度做到亚样本级（否则 1Hz 的量化误差会累积成跑调）
-      double a = r[k - 1], b = r[k], cc = r[k + 1];
-      double den = a - 2.0 * b + cc;
-      double off = (fabs(den) > 1e-9) ? (0.5 * (a - cc) / den) : 0.0;
+      double aa = r[k - 1], b = r[k], cc = r[k + 1];
+      double den = aa - 2.0 * b + cc;
+      double off = (fabs(den) > 1e-9) ? (0.5 * (aa - cc) / den) : 0.0;
       if (off > 1.0) off = 1.0;
       if (off < -1.0) off = -1.0;
       double lag = (double)(lo + k) + off;
       if (lag < 2.0) return 0.0f;
-      return (float)((double)sr / lag);
+      got = (float)((double)sr / lag);
+      break;
     }
   }
-  return 0.0f;
+  if (got < 65.0f || got > 420.0f) return 0.0f;
+  // 连续性：一帧跳超过 6 个半音基本是锁错周期（真语音高渐变远小于这个速度）
+  if (prev > 0.0f) {
+    float d = 12.0f * log2f(got / prev);
+    if (d > 6.0f || d < -6.0f) return 0.0f;
+  }
+  return got;
 }
 
 /// 把一个 chunk 的样本过一遍移调器（没有目标基频时原样返回）
@@ -303,16 +331,29 @@ static void ps_apply(rb_llvc *c, const double *src, float *dst) {
   }
   if (c->psAccN >= 1024 || (c->psTick++ % 4) == 3) {
     int sr = (c->chunk == 624) ? 24000 : 16000;
-    float f = rb_ps_est_f0(c->psAcc, c->psAccN, sr);
+    float f = rb_ps_est_f0(c->psAcc, c->psAccN, sr, c->psF0);
     if (f > 0.0f) {
       c->psF0 = (c->psF0 > 0.0f) ? (0.7f * c->psF0 + 0.3f * f) : f;
       float semis = 12.0f * log2f(c->psTargetHz / c->psF0);
       if (semis > 9.0f) semis = 9.0f;
       if (semis < -9.0f) semis = -9.0f;
-      // 一阶平滑，避免换气/清音造成台阶式跳变
-      c->psSemis = (c->psSemis == 0.0f) ? semis : (0.75f * c->psSemis + 0.25f * semis);
-      if (fabsf(c->psSemis) < 0.25f) c->psSemis = 0.0f;
-      rb_wsola_set_pitch(c->ps, c->psSemis);
+      if (fabsf(semis) < 0.25f) semis = 0.0f;
+      // 候选确认：连续两窗算出的移调量接近才生效。
+      // 单窗突跳（首块瞬态、清音段锁错周期）不会把人声瞬间拽走。
+      if (c->psCandN > 0 && fabsf(semis - c->psCand) < 1.0f) {
+        c->psCandN++;
+      } else {
+        c->psCand = semis;
+        c->psCandN = 1;
+      }
+      if (c->psCandN >= 2) {
+        // 一阶平滑，避免换气造成台阶式跳变
+        c->psSemis = (c->psSemis == 0.0f) ? semis : (0.75f * c->psSemis + 0.25f * semis);
+        if (fabsf(c->psSemis - c->psSemisApplied) > 0.05f) {
+          rb_wsola_set_pitch(c->ps, c->psSemis);
+          c->psSemisApplied = c->psSemis;
+        }
+      }
     }
     c->psAccN = 0;
   }
@@ -388,6 +429,9 @@ void rb_llvc_set_target_hz(rb_llvc *ctx, float hz) {
   ctx->psTargetHz = hz;
   ctx->psF0 = 0.0f;
   ctx->psSemis = 0.0f;
+  ctx->psCand = 0.0f;
+  ctx->psCandN = 0;
+  ctx->psSemisApplied = 0.0f;
   ctx->psAccN = 0;
   ctx->psTick = 0;
   if (ctx->ps) {
@@ -430,6 +474,9 @@ rb_llvc *rb_llvc_create(const char *modelPath) {
   c->psTargetHz = 0.0f;
   c->psSemis = 0.0f;
   c->psF0 = 0.0f;
+  c->psCand = 0.0f;
+  c->psCandN = 0;
+  c->psSemisApplied = 0.0f;
   c->psAccN = 0;
   c->psTick = 0;
   c->enc = (float *)calloc(LL_ENC_N, sizeof(float));
@@ -513,7 +560,13 @@ void rb_llvc_reset(rb_llvc *ctx) {
   ctx->psTick = 0;
   ctx->psF0 = 0.0f;
   ctx->psSemis = 0.0f;
-  if (ctx->ps) rb_wsola_reset(ctx->ps);
+  ctx->psCand = 0.0f;
+  ctx->psCandN = 0;
+  ctx->psSemisApplied = 0.0f;
+  if (ctx->ps) {
+    rb_wsola_reset(ctx->ps);
+    rb_wsola_set_pitch(ctx->ps, 0.0f);
+  }
   memset(ctx->dl, 0, sizeof(ctx->dl));
   memset(ctx->dl2, 0, sizeof(ctx->dl2));
   memset(ctx->b16, 0, (size_t)ctx->chunk * 4 * sizeof(float));
@@ -587,6 +640,9 @@ void rb_llvc_reset_ring(rb_llvc *ctx) {
   // 尾巴按新格式放出来（听感是半秒的走音）。
   ctx->psAccN = 0;
   ctx->psTick = 0;
+  ctx->psCand = 0.0f;
+  ctx->psCandN = 0;
+  ctx->psSemisApplied = 0.0f;
   if (ctx->ps) rb_wsola_reset(ctx->ps);
 }
 
