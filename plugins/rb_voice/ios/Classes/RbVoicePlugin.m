@@ -557,6 +557,23 @@ static int rb_perm_int(void) {
 
 // ---------------- 模型目录与音色切换 ----------------
 
+/// 每个音色槽位的目标基频（Hz）。
+/// LLVC 是掩码式 VC，输出 F0 等于输入 F0（实测教师给 115/145/176Hz 都拉不动），
+/// 所以年龄/性别的音高层级只能靠 rb_llvc_set_target_hz 这一级移调来给：
+/// 模型负责音色，基频在这里定，七个槽位才真的听得出来是七个人。
+/// 0 = 不移调（真声级就是官方模型的原始输出）。
+static float rb_voice_target_hz(NSString *voice) {
+  if (![voice isKindOfClass:[NSString class]] || voice.length == 0) return 0.0f;
+  if ([voice isEqualToString:@"ll_youth_male"])   return 175.0f;
+  if ([voice isEqualToString:@"ll_mid_male"])     return 145.0f;
+  if ([voice isEqualToString:@"ll_old_male"])     return 118.0f;
+  if ([voice isEqualToString:@"ll_youth_female"]) return 265.0f;
+  if ([voice isEqualToString:@"ll_mid_female"])   return 215.0f;
+  if ([voice isEqualToString:@"ll_old_female"])   return 180.0f;
+  // 真声级、以及任何自定义热加载模型：保持原样，不叠加移调
+  return 0.0f;
+}
+
 - (NSString *)modelsDir {
   if (_modelsDir) return _modelsDir;
   NSArray<NSString *> *paths =
@@ -619,6 +636,12 @@ static int rb_perm_int(void) {
       _llvcLoggedBlocks = 0;
       // 通话中调过的增益要能续上，否则换一次音色就被模型默认值盖回去
       if (_llvc && _llvcGain > 0.1f) rb_llvc_set_gain(_llvc, _llvcGain);
+      // 音高层级由槽位决定：模型只换音色，F0 在这一级被拉到目标值
+      if (_llvc) {
+        float hz = rb_voice_target_hz(voice);
+        rb_llvc_set_target_hz(_llvc, hz);
+        rb_flog(@"LLVC 音色 %@ 目标基频 %.0fHz", voice, hz);
+      }
       rb_log_footprint([NSString stringWithFormat:@"装载LLVC %@ 后", v]);
       rb_flog(@"LLVC 音色 %@ 装载结果=%d", _voice, (int)_llvcReady);
       return;
@@ -664,6 +687,18 @@ static int rb_perm_int(void) {
 /// pathForResource:inDirectory:@"flutter_assets/…" 永远返回 nil（真机日志
 /// "LLVC 音色 ll_f8312 找不到模型文件，回退 WSOLA" 就是这个）。所以这里把
 /// 旧布局、新布局、App.framework 的 bundle 三种都试一遍，最后再全包递归兜底。
+/// LLVC 模型路径解析。优先级：
+///   1. 沙盒 Documents/rvc/<voice>.onnx         （用 AFC/文件 App 自己塞的，方便换音色不重装）
+///   2. 沙盒 Documents/rvc/llvc_<short>_24k.onnx（有就优先）→ 再看 _16k.onnx
+///   3. 包内 flutter_assets/assets/llvc/llvc_<short>_24k.onnx → 再看 _16k.onnx
+/// 音色 id 形如 ll_f8312，short 即 f8312。
+///
+/// 坑：Flutter 3.x 之后 flutter_assets 不再放 Runner.app 根目录，而是塞进
+/// Runner.app/Frameworks/App.framework/flutter_assets，mainBundle 上
+/// pathForResource:inDirectory:@"flutter_assets/…" 永远返回 nil（真机日志
+/// "LLVC 音色 ll_f8312 找不到模型文件，回退 WSOLA" 就是这个）。所以这里把
+/// 旧布局、新布局、App.framework 的 bundle 三种都试一遍，最后再全包递归兜底。
+
 - (NSString *)llvcModelPathForVoice:(NSString *)voice {
   NSFileManager *fm = [NSFileManager defaultManager];
   NSString *dir = [self modelsDir];

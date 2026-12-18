@@ -66,6 +66,11 @@ void rb_llvc_destroy(rb_llvc *ctx);
 /// 输出增益（默认 1.30：LLVC 训练目标本身比原声低约 2.4dB）
 void rb_llvc_set_gain(rb_llvc *ctx, float gain);
 
+/// 目标基频（Hz）：LLVC 本身保持输入 F0，七个音色槽位的音高层级靠这一级移调。
+/// 0 = 关闭（真声级）。常见取值：青年男 175 / 中年男 145 / 老年男 118 /
+/// 青年女 265 / 中年女 215 / 老年女 180。
+void rb_llvc_set_target_hz(rb_llvc *ctx, float hz);
+
 #ifdef __cplusplus
 }
 #endif

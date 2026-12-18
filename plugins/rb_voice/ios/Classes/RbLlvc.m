@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "rb_wsola.h"
+
 /// 说明
 /// ---------------------------------------------------------------
 /// LLVC（Low-Latency Low-Resource Voice Conversion）端侧实时变声。
@@ -70,6 +72,18 @@ typedef struct rb_llvc {
   double nz1, nz2;   // notch 状态 (DF2T)
   double l1z1, l1z2; // 低通第一级
   double l2z1, l2z2; // 低通第二级
+  // ---- 音高后处理：LLVC 只换音色，不动基频；七个槽位靠这一级拉到各自目标基频 ----
+  // 掩码式 VC 天生保持 F0（实测教师 115/145/176Hz 训出来，输出一律贴着输入走），
+  // 所以年龄/性别的音高层级必须由外部移调来给，模型只管音色。
+  rb_wsola *ps;
+  int16_t *psIn;
+  int16_t *psOut;
+  float psTargetHz;  // 0 = 关闭移调
+  float psSemis;     // 当前移调量（半音，带平滑）
+  float psF0;        // 平滑后的输入基频
+  float psAcc[1024]; // 基频估计用的累积窗（16k/24k 都用 1024 点，够 4 个 80Hz 周期）
+  int psAccN;
+  int psTick;
   // 16k → 48k
   float dl2[RES_TAPS];
   int dl2w;
@@ -230,10 +244,106 @@ static inline double rb_lpf(rb_llvc *c, double x) {
   return biq(x, 1.0, 2.0, 1.0, 1.51824184, 0.70396266, &c->l2z1, &c->l2z2);
 }
 
+/// 归一化自相关估基频。只用来算移调量，不进音频路径。
+/// 取「相关度达到峰值 90% 的最小周期」，而不是全局最大值 —— 全局最大常落在
+/// 2 倍周期上，估出来直接低一个八度（实测纯音 220Hz 会读成 110Hz），
+/// 移调量随之翻倍，人声就被拉到失真的位置。
+/// 返回 0 表示这一窗判为清音/静音，调用方保持上次的移调量不动。
+static float rb_ps_est_f0(const float *x, int n, int sr) {
+  int lo = sr / 420;              // 420Hz 上限
+  int hi = sr / 65;               // 65Hz 下限
+  if (hi >= n - 8) hi = n - 8;
+  if (lo < 3 || hi <= lo + 2) return 0.0f;
+  double e0 = 0.0;
+  for (int i = 0; i < n; i++) e0 += (double)x[i] * x[i];
+  if (e0 < 1e-6) return 0.0f;
+  static float r[512];
+  float rmax = 0.0f;
+  int span = hi - lo + 1;
+  if (span > 512) span = 512;
+  for (int k = 0; k < span; k++) {
+    int lag = lo + k;
+    double acc = 0.0, e1 = 0.0;
+    int m = n - lag;
+    for (int i = 0; i < m; i++) {
+      acc += (double)x[i] * x[i + lag];
+      e1 += (double)x[i + lag] * x[i + lag];
+    }
+    float v = (e1 < 1e-9) ? 0.0f : (float)(acc / sqrt(e0 * e1));
+    r[k] = v;
+    if (v > rmax) rmax = v;
+  }
+  if (rmax < 0.45f) return 0.0f;
+  float thr = 0.90f * rmax;
+  for (int k = 1; k + 1 < span; k++) {
+    if (r[k] >= thr && r[k] >= r[k - 1] && r[k] >= r[k + 1]) {
+      // 抛物线插值，把周期精度做到亚样本级（否则 1Hz 的量化误差会累积成跑调）
+      double a = r[k - 1], b = r[k], cc = r[k + 1];
+      double den = a - 2.0 * b + cc;
+      double off = (fabs(den) > 1e-9) ? (0.5 * (a - cc) / den) : 0.0;
+      if (off > 1.0) off = 1.0;
+      if (off < -1.0) off = -1.0;
+      double lag = (double)(lo + k) + off;
+      if (lag < 2.0) return 0.0f;
+      return (float)((double)sr / lag);
+    }
+  }
+  return 0.0f;
+}
+
+/// 把一个 chunk 的样本过一遍移调器（没有目标基频时原样返回）
+static void ps_apply(rb_llvc *c, const double *src, float *dst) {
+  if (!c->ps || !c->psIn || !c->psOut || c->psTargetHz <= 0.0f) {
+    for (int i = 0; i < c->chunk; i++) dst[i] = (float)src[i];
+    return;
+  }
+  // 1) 累积 1024 点做基频估计（约每 4 块 = 104ms 更新一次，省 CPU）
+  for (int i = 0; i < c->chunk && c->psAccN < 1024; i++) {
+    c->psAcc[c->psAccN++] = (float)src[i];
+  }
+  if (c->psAccN >= 1024 || (c->psTick++ % 4) == 3) {
+    int sr = (c->chunk == 624) ? 24000 : 16000;
+    float f = rb_ps_est_f0(c->psAcc, c->psAccN, sr);
+    if (f > 0.0f) {
+      c->psF0 = (c->psF0 > 0.0f) ? (0.7f * c->psF0 + 0.3f * f) : f;
+      float semis = 12.0f * log2f(c->psTargetHz / c->psF0);
+      if (semis > 9.0f) semis = 9.0f;
+      if (semis < -9.0f) semis = -9.0f;
+      // 一阶平滑，避免换气/清音造成台阶式跳变
+      c->psSemis = (c->psSemis == 0.0f) ? semis : (0.75f * c->psSemis + 0.25f * semis);
+      if (fabsf(c->psSemis) < 0.25f) c->psSemis = 0.0f;
+      rb_wsola_set_pitch(c->ps, c->psSemis);
+    }
+    c->psAccN = 0;
+  }
+  // 2) 转 int16 → WSOLA → 回 float
+  for (int i = 0; i < c->chunk; i++) {
+    double v = src[i];
+    if (v > 1.0) v = 1.0;
+    if (v < -1.0) v = -1.0;
+    c->psIn[i] = (int16_t)lrint(v * 32767.0);
+  }
+  int got = rb_wsola_process(c->ps, c->psIn, c->chunk, c->psOut);
+  if (got <= 0) {
+    for (int i = 0; i < c->chunk; i++) dst[i] = (float)src[i];
+    return;
+  }
+  for (int i = 0; i < c->chunk; i++) {
+    dst[i] = (i < got) ? (float)((double)c->psOut[i] / 32767.0) : 0.0f;
+  }
+}
+
 /// 把一块 sr 域结果升采样到 48k 并推进环形缓冲
 static void emit_chunk(rb_llvc *c) {
+  // 先在 16k/24k 域上做陷波 + 低通，再按目标基频移调，最后升采样。
+  double tmp[1024];
   for (int i = 0; i < c->chunk; i++) {
-    double sm = rb_lpf(c, rb_notch(c, (double)c->chunkOut[i]));
+    tmp[i] = rb_lpf(c, rb_notch(c, (double)c->chunkOut[i]));
+  }
+  float shifted[1024];
+  ps_apply(c, tmp, shifted);
+  for (int i = 0; i < c->chunk; i++) {
+    double sm = (double)shifted[i];
     for (int j = 0; j < c->interp; j++) {
       c->dl2[c->dl2w] = (j == 0) ? (float)sm : 0.0f;
       c->dl2w = (c->dl2w + 1) % RES_TAPS;
@@ -268,6 +378,24 @@ int rb_llvc_platform_supported(void) {
 
 int rb_llvc_is_ready(rb_llvc *ctx) { return ctx ? ctx->ready : 0; }
 
+/// 目标基频（Hz）。0 = 关闭移调（真声级保持原样）。
+/// 每个槽位给一个固定值，LLVC 只负责音色，音高层级由这里决定。
+void rb_llvc_set_target_hz(rb_llvc *ctx, float hz) {
+  if (!ctx) return;
+  if (hz < 0.0f) hz = 0.0f;
+  if (hz > 0.0f && hz < 70.0f) hz = 70.0f;
+  if (hz > 400.0f) hz = 400.0f;
+  ctx->psTargetHz = hz;
+  ctx->psF0 = 0.0f;
+  ctx->psSemis = 0.0f;
+  ctx->psAccN = 0;
+  ctx->psTick = 0;
+  if (ctx->ps) {
+    rb_wsola_reset(ctx->ps);
+    rb_wsola_set_pitch(ctx->ps, 0.0f);
+  }
+}
+
 void rb_llvc_set_gain(rb_llvc *ctx, float gain) {
   if (ctx && gain > 0.1f && gain < 4.0f) ctx->gain = gain;
 }
@@ -296,6 +424,14 @@ rb_llvc *rb_llvc_create(const char *modelPath) {
   c->chunkIn = (float *)calloc((size_t)c->chunk, sizeof(float));
   c->chunkOut = (float *)calloc((size_t)c->chunk, sizeof(float));
   c->b16 = (float *)calloc((size_t)c->chunk * 4, sizeof(float));
+  c->psIn = (int16_t *)calloc((size_t)c->chunk, sizeof(int16_t));
+  c->psOut = (int16_t *)calloc((size_t)c->chunk, sizeof(int16_t));
+  c->ps = rb_wsola_create(is24 ? 24000 : 16000, 0.0f);
+  c->psTargetHz = 0.0f;
+  c->psSemis = 0.0f;
+  c->psF0 = 0.0f;
+  c->psAccN = 0;
+  c->psTick = 0;
   c->enc = (float *)calloc(LL_ENC_N, sizeof(float));
   c->dec = (float *)calloc(LL_DEC_N, sizeof(float));
   c->ob = (float *)calloc(LL_OUTB_N, sizeof(float));
@@ -373,6 +509,11 @@ void rb_llvc_reset(rb_llvc *ctx) {
   ctx->l2z1 = ctx->l2z2 = 0.0;
   ctx->ringW = 0;
   ctx->ringR = 0;
+  ctx->psAccN = 0;
+  ctx->psTick = 0;
+  ctx->psF0 = 0.0f;
+  ctx->psSemis = 0.0f;
+  if (ctx->ps) rb_wsola_reset(ctx->ps);
   memset(ctx->dl, 0, sizeof(ctx->dl));
   memset(ctx->dl2, 0, sizeof(ctx->dl2));
   memset(ctx->b16, 0, (size_t)ctx->chunk * 4 * sizeof(float));
@@ -442,6 +583,11 @@ void rb_llvc_reset_ring(rb_llvc *ctx) {
   ctx->dl2w = 0;
   ctx->decPhase = 0;
   ctx->b16N = 0;
+  // 移调器内部也有 80ms 级缓冲，时钟域一变必须一起丢掉，否则会把旧格式的
+  // 尾巴按新格式放出来（听感是半秒的走音）。
+  ctx->psAccN = 0;
+  ctx->psTick = 0;
+  if (ctx->ps) rb_wsola_reset(ctx->ps);
 }
 
 void rb_llvc_stats(rb_llvc *ctx, double *avgMs, double *maxMs, int *blocks) {
@@ -466,6 +612,9 @@ void rb_llvc_destroy(rb_llvc *ctx) {
     if (ctx->so) ctx->ort->ReleaseSessionOptions(ctx->so);
     if (ctx->env) ctx->ort->ReleaseEnv(ctx->env);
   }
+  if (ctx->ps) rb_wsola_destroy(ctx->ps);
+  free(ctx->psIn);
+  free(ctx->psOut);
   free(ctx->ring);
   free(ctx->chunkIn);
   free(ctx->chunkOut);
