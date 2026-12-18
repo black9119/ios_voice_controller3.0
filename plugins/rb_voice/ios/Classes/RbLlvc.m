@@ -63,6 +63,13 @@ typedef struct rb_llvc {
   // sr 域累积（按 chunk*4 动态分配）
   float *b16;
   int b16N;
+
+  // ---- 输出后处理：1kHz 陷波 + 6.8k 四阶低通 ----
+  // 实测所有 LLVC 模型输出在停顿段都有一条 1000Hz 窄带哨音（比底噪高 26~34dB），
+  // 外加 4k 以上宽带沙声；真人录音没有。这里在 16k 域上滤掉，语音耗时 <1% CPU。
+  double nz1, nz2;   // notch 状态 (DF2T)
+  double l1z1, l1z2; // 低通第一级
+  double l2z1, l2z2; // 低通第二级
   // 16k → 48k
   float dl2[RES_TAPS];
   int dl2w;
@@ -201,11 +208,34 @@ done:
   return ok;
 }
 
+/// 二阶 IIR（直接 II 型转置），系数固定，单声道
+static inline double biq(double x, double b0, double b1, double b2,
+                         double a1, double a2, double *z1, double *z2) {
+  double y = b0 * x + *z1;
+  *z1 = b1 * x - a1 * y + *z2;
+  *z2 = b2 * x - a2 * y;
+  return y;
+}
+
+/// 1kHz 陷波（Q=30，去掉模型固有的窄带哨音）
+static inline double rb_notch(rb_llvc *c, double x) {
+  return biq(x, 0.99349748, -1.83574398, 0.99349748, -1.83574398, 0.98699496,
+             &c->nz1, &c->nz2);
+}
+
+/// 6.8kHz 四阶低通（两级二阶，压掉宽带沙声）
+static inline double rb_lpf(rb_llvc *c, double x) {
+  x = biq(x, 0.53658853, 1.07317706, 0.53658853, 1.25544047, 0.40901378,
+          &c->l1z1, &c->l1z2);
+  return biq(x, 1.0, 2.0, 1.0, 1.51824184, 0.70396266, &c->l2z1, &c->l2z2);
+}
+
 /// 把一块 sr 域结果升采样到 48k 并推进环形缓冲
 static void emit_chunk(rb_llvc *c) {
   for (int i = 0; i < c->chunk; i++) {
+    double sm = rb_lpf(c, rb_notch(c, (double)c->chunkOut[i]));
     for (int j = 0; j < c->interp; j++) {
-      c->dl2[c->dl2w] = (j == 0) ? c->chunkOut[i] : 0.0f;
+      c->dl2[c->dl2w] = (j == 0) ? (float)sm : 0.0f;
       c->dl2w = (c->dl2w + 1) % RES_TAPS;
       float v = res_dot(c->h, c->dl2, c->dl2w) * (float)c->interp * c->gain;
       // 软限幅：原来直接切在 0.98，响一点的音节就是硬削波，听着"劈、刺"，
@@ -338,6 +368,9 @@ void rb_llvc_reset(rb_llvc *ctx) {
   ctx->dlw = 0;
   ctx->decPhase = 0;
   ctx->dl2w = 0;
+  ctx->nz1 = ctx->nz2 = 0.0;
+  ctx->l1z1 = ctx->l1z2 = 0.0;
+  ctx->l2z1 = ctx->l2z2 = 0.0;
   ctx->ringW = 0;
   ctx->ringR = 0;
   memset(ctx->dl, 0, sizeof(ctx->dl));
