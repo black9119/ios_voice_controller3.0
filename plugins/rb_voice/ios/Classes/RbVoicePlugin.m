@@ -562,6 +562,32 @@ static int rb_perm_int(void) {
 /// 所以年龄/性别的音高层级只能靠 rb_llvc_set_target_hz 这一级移调来给：
 /// 模型负责音色，基频在这里定，七个槽位才真的听得出来是七个人。
 /// 0 = 不移调（真声级就是官方模型的原始输出）。
+/// v45 批量音色 id 形如 ll_x_m098 / ll_x_of300：
+/// 前缀 m/f/om/of 决定复用哪个模型，末尾三位数字就是目标基频。
+/// 把 id 解析成 (模型别名, 目标基频)，解析不出来返回 NO。
+static BOOL rb_voice_parse_v45(NSString *voice, NSString **alias, float *hz) {
+  if (![voice hasPrefix:@"ll_x_"]) return NO;
+  NSString *body = [voice substringFromIndex:5];   // 例如 m098 / of300
+  if (body.length < 4) return NO;
+  NSString *letters = [body substringToIndex:body.length - 3];
+  NSString *digits = [body substringFromIndex:body.length - 3];
+  for (NSInteger i = 0; i < (NSInteger)digits.length; i++) {
+    unichar ch = [digits characterAtIndex:i];
+    if (ch < '0' || ch > '9') return NO;
+  }
+  float v = (float)[digits integerValue];
+  if (v < 65.0f || v > 400.0f) return NO;
+  NSString *a = nil;
+  if ([letters isEqualToString:@"om"]) a = @"old_male";
+  else if ([letters isEqualToString:@"of"]) a = @"old_female";
+  else if ([letters isEqualToString:@"m"]) a = @"mid_male";
+  else if ([letters isEqualToString:@"f"]) a = @"mid_female";
+  if (!a) return NO;
+  if (alias) *alias = a;
+  if (hz) *hz = v;
+  return YES;
+}
+
 static float rb_voice_target_hz(NSString *voice) {
   if (![voice isKindOfClass:[NSString class]] || voice.length == 0) return 0.0f;
   if ([voice isEqualToString:@"ll_youth_male"])   return 175.0f;
@@ -570,6 +596,10 @@ static float rb_voice_target_hz(NSString *voice) {
   if ([voice isEqualToString:@"ll_youth_female"]) return 265.0f;
   if ([voice isEqualToString:@"ll_mid_female"])   return 215.0f;
   if ([voice isEqualToString:@"ll_old_female"])   return 180.0f;
+  {
+    float hz = 0.0f;
+    if (rb_voice_parse_v45(voice, NULL, &hz)) return hz;
+  }
   // 真声级、以及任何自定义热加载模型：保持原样，不叠加移调
   return 0.0f;
 }
@@ -705,6 +735,11 @@ static float rb_voice_target_hz(NSString *voice) {
   NSString *a = [dir stringByAppendingPathComponent:[voice stringByAppendingString:@".onnx"]];
   if ([fm fileExistsAtPath:a]) return a;
   NSString *shortId = [voice hasPrefix:@"ll_"] ? [voice substringFromIndex:3] : voice;
+  // v45 批量音色只复用现有模型：ll_x_m098 → mid_male，ll_x_of300 → old_female
+  {
+    NSString *alias = nil;
+    if (rb_voice_parse_v45(voice, &alias, NULL)) shortId = alias;
+  }
   // 24k 优先：原生侧按文件名里的 "_24k" 自动切到 chunk 624 / front 48 / 2 倍重采样，
   // 所以这里只负责"有 24k 就用 24k，没有才回退 16k"，不用另开接口。
   NSArray<NSString *> *files = @[

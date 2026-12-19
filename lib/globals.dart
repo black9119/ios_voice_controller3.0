@@ -226,6 +226,35 @@ class Globals {
     <String>['ll_youth_female', '青年女声'],
     <String>['ll_mid_female', '中年女声'],
     <String>['ll_old_female', '老年女声'],
+
+    // ======== v45：批量扩展音色（24 个，供挑选用）=======
+    // id 规则：ll_x_<音色><三位目标基频>，原生侧靠 id 后缀解析目标基频，
+    // 模型按音色字母别名复用（m→中年男、f→中年女、om→老年男、of→老年女），
+    // 不额外打包模型，安装体积不变。
+    <String>['ll_x_m098', '男·极低 98Hz'],
+    <String>['ll_x_m110', '男·低音 110Hz'],
+    <String>['ll_x_m133', '男·醇厚 133Hz'],
+    <String>['ll_x_m156', '男·厚实 156Hz'],
+    <String>['ll_x_m168', '男·清厚 168Hz'],
+    <String>['ll_x_m190', '男·明亮 190Hz'],
+    <String>['ll_x_m208', '男·偏高 208Hz'],
+    <String>['ll_x_f195', '女·低沉 195Hz'],
+    <String>['ll_x_f205', '女·暖声 205Hz'],
+    <String>['ll_x_f228', '女·柔和 228Hz'],
+    <String>['ll_x_f240', '女·清亮 240Hz'],
+    <String>['ll_x_f268', '女·甜声 268Hz'],
+    <String>['ll_x_f285', '女·少女 285Hz'],
+    <String>['ll_x_f310', '女·高音 310Hz'],
+    <String>['ll_x_om105', '老男·苍老 105Hz'],
+    <String>['ll_x_om120', '老男·沙哑 120Hz'],
+    <String>['ll_x_om140', '老男·低沉 140Hz'],
+    <String>['ll_x_om160', '老男·厚声 160Hz'],
+    <String>['ll_x_om175', '老男·偏亮 175Hz'],
+    <String>['ll_x_of185', '老女·苍老 185Hz'],
+    <String>['ll_x_of210', '老女·沙声 210Hz'],
+    <String>['ll_x_of232', '老女·柔老 232Hz'],
+    <String>['ll_x_of255', '老女·清老 255Hz'],
+    <String>['ll_x_of300', '老女·尖细 300Hz'],
   ];
 
   /// v40：通话免提（扬声器）状态。A/B 端共享，接听推流后按这个状态重设路由，
