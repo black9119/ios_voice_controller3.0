@@ -1,7 +1,7 @@
 name: ios_voice_controller
 description: "iOS Voice Controller"
 publish_to: 'none'
-version: 1.0.0+45
+version: 1.0.0+46
 
 environment:
   sdk: '>=3.2.0 <4.0.0'
